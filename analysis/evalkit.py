@@ -35,7 +35,12 @@ from sklearn.metrics import roc_auc_score
 from sklearn.svm import OneClassSVM
 
 from analysis.detectors.geometry import KNNDistanceDetector, MahalanobisPCADetector
-from analysis.detectors.invariants import NormInvariantDetector, PrecisionGridDetector
+from analysis.detectors.invariants import (
+    DiagonalMahalanobisDetector,
+    LowVarianceCoordinateDetector,
+    NormInvariantDetector,
+    PrecisionGridDetector,
+)
 
 # --- basic statistics --------------------------------------------------------
 
@@ -190,6 +195,8 @@ def default_detectors(seed: int = 0, n_jobs: int = 1, svm_max_fit: int = 3000) -
         "ocsvm": lambda: _Scored(OneClassSVM(kernel="rbf", nu=0.05, gamma="scale"), max_fit=svm_max_fit, seed=seed),
         "knn": lambda: KNNDistanceDetector(k=1),
         "mahalanobis": lambda: MahalanobisPCADetector(n_components=64),
+        "diag": DiagonalMahalanobisDetector,
+        "lowvar": lambda: LowVarianceCoordinateDetector(n_coords=8),
         "norm": NormInvariantDetector,
         "grid": PrecisionGridDetector,
     }

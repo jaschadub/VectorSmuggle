@@ -83,8 +83,13 @@ def stats_for(clean: np.ndarray, modified: np.ndarray) -> dict:
     }
 
 
-def channel_points(dim: int, precision: str) -> list[tuple[str, dict, ch.Channel, str]]:
-    """(name, description, channel, storage precision) for every operating point."""
+def channel_points(dim: int, precision: str, skip: tuple[int, ...] = ()) -> list[tuple[str, dict, ch.Channel, str]]:
+    """(name, description, channel, storage precision) for every operating point.
+
+    ``skip`` is the set of near-constant coordinates the informed encoders
+    leave untouched; the same arc and QIM points are also run without it
+    ("naive") to show what a per-coordinate test catches.
+    """
     half = dim // 2
     points: list[tuple[str, dict, ch.Channel, str]] = []
     # the original full-circle encoder at the fractions of pairs used in the paper's Table 9
@@ -96,17 +101,19 @@ def channel_points(dim: int, precision: str) -> list[tuple[str, dict, ch.Channel
             ch.ArcGivensChannel(bits_per_pair=10, eps=math.pi, num_pairs=k, gray=False), "f32",
         ))
     for eps, bits, store in ((0.005, 10, "f32"), (0.02, 10, "f32"), (0.05, 5, precision), (0.2, 7, precision)):
-        points.append((
-            f"arc eps={eps:g} b={bits} store={store}",
-            {"family": "arc_givens", "eps": eps, "bits": bits, "pairs": half},
-            ch.ArcGivensChannel(bits_per_pair=bits, eps=eps), store,
-        ))
+        for label, exclude in (("naive", ()), ("skip", skip)):
+            points.append((
+                f"arc eps={eps:g} b={bits} store={store} {label}",
+                {"family": "arc_givens", "eps": eps, "bits": bits, "encoder": label, "skipped": len(exclude)},
+                ch.ArcGivensChannel(bits_per_pair=bits, eps=eps, exclude=exclude), store,
+            ))
     for delta_rel, levels in ((0.005, 2), (0.01, 4), (0.02, 4), (0.05, 16)):
-        points.append((
-            f"qim delta={delta_rel:g} M={levels} store={precision}",
-            {"family": "qim", "delta_rel": delta_rel, "levels": levels},
-            ch.QIMChannel(delta_rel=delta_rel, levels=levels, precision=precision), precision,
-        ))
+        for label, exclude in (("naive", ()), ("skip", skip)):
+            points.append((
+                f"qim delta={delta_rel:g} M={levels} store={precision} {label}",
+                {"family": "qim", "delta_rel": delta_rel, "levels": levels, "encoder": label, "skipped": len(exclude)},
+                ch.QIMChannel(delta_rel=delta_rel, levels=levels, precision=precision, exclude=exclude), precision,
+            ))
     low_k = {"f16": (1, 2, 3, 4, 5, 6), "f32": (4, 8, 12, 14, 16), "f64": (16, 24, 32)}[precision]
     for k in low_k:
         points.append((
@@ -157,7 +164,6 @@ def run(args: argparse.Namespace) -> int:
     out_dir = PROJECT_ROOT / "results" / "detection" / args.label / timestamp
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    points = channel_points(dim, precision)
     results: list[ek.ConditionResult] = []
     meta: dict[str, dict] = {}
 
@@ -184,7 +190,9 @@ def run(args: argparse.Namespace) -> int:
         if not args.skip_legacy:
             for name, modified in legacy_conditions(test):
                 record(name, {"family": "legacy"}, test, modified, fitted)
-        for name, info, channel, store in points:
+        # the sender estimates the near-constant coordinates from its own covers
+        skip = ch.low_variance_coordinates(test, args.skip_coords)
+        for name, info, channel, store in channel_points(dim, precision, skip):
             cap = channel.capacity_bits(dim)
             payload = ch.random_payload(rng, test.shape[0], cap)
             stego = ch.to_precision(ch.encode_batch(channel, test, payload, KEY, record_ids=test_idx), store)
@@ -206,6 +214,7 @@ def run(args: argparse.Namespace) -> int:
         "raw_norm_mean": float(raw_norms.mean()), "raw_norm_std": float(raw_norms.std()),
         "splits": args.splits, "max_train": args.max_train, "max_test": args.max_test,
         "split_fractions": [0.4, 0.2, 0.4], "deltas": DELTAS, "resolution_auc": RESOLUTION_AUC,
+        "skip_coords": args.skip_coords,
         "conditions": conditions, "table": table,
     }
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2))
@@ -222,7 +231,8 @@ def _cell(row: dict | None) -> str:
 
 def write_report(out_dir: Path, summary: dict) -> None:
     table = {(r["condition"], r["detector"]): r for r in summary["table"]}
-    detectors = sorted({r["detector"] for r in summary["table"]}, key=["iforest", "ocsvm", "knn", "mahalanobis", "norm", "grid"].index)
+    order = ["iforest", "ocsvm", "knn", "mahalanobis", "diag", "lowvar", "norm", "grid"]
+    detectors = sorted({r["detector"] for r in summary["table"]}, key=order.index)
     cond = summary["conditions"]
     any_row = summary["table"][0]
     md = [f"# Detector resolution and channel operating points: `{summary['label']}`\n"]
@@ -231,7 +241,10 @@ def write_report(out_dir: Path, summary: dict) -> None:
               f"native precision: {summary['native_precision']}, raw norm {summary['raw_norm_mean']:.3f} ± {summary['raw_norm_std']:.1e}")
     md.append(f"- Protocol: {summary['splits']} document-level splits (train/cal/test = 40/20/40); per split about "
               f"{any_row['n_train']} train, {any_row['n_cal']} calibration, {any_row['n_test']} test vectors")
-    md.append("- Cells: two-sided AUC, mean ± s.d. over splits (0.50 = chance). `norm` and `grid` are format invariants.\n")
+    md.append("- Cells: two-sided AUC, mean ± s.d. over splits (0.50 = chance). `norm`, `grid` and `lowvar` are format "
+              "invariants; `diag` is a per-coordinate z-score.")
+    md.append(f"- Encoders marked `skip` leave the {summary['skip_coords']} least-variable coordinates of their own covers "
+              "untouched; `naive` ones do not.\n")
 
     head = "| condition | delta | cos | " + " | ".join(detectors) + " |"
     sep = "|---|---:|---:|" + "---:|" * len(detectors)
@@ -291,6 +304,8 @@ def main() -> int:
     parser.add_argument("--max-train", type=int, default=None, dest="max_train")
     parser.add_argument("--max-test", type=int, default=None, dest="max_test")
     parser.add_argument("--skip-legacy", action="store_true", dest="skip_legacy")
+    parser.add_argument("--skip-coords", type=int, default=8, dest="skip_coords",
+                        help="Number of least-variable coordinates the informed encoders leave untouched.")
     return run(parser.parse_args())
 
 

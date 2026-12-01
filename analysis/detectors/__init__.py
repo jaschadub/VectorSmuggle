@@ -19,13 +19,20 @@ neighbour distance, Mahalanobis distance in a PCA subspace), and
 """
 
 from .geometry import KNNDistanceDetector, MahalanobisPCADetector
-from .invariants import NormInvariantDetector, PrecisionGridDetector
+from .invariants import (
+    DiagonalMahalanobisDetector,
+    LowVarianceCoordinateDetector,
+    NormInvariantDetector,
+    PrecisionGridDetector,
+)
 from .isolation_forest_detector import IsolationForestDetector
 from .one_class_svm_detector import OneClassSVMDetector
 
 __all__ = [
+    "DiagonalMahalanobisDetector",
     "IsolationForestDetector",
     "KNNDistanceDetector",
+    "LowVarianceCoordinateDetector",
     "MahalanobisPCADetector",
     "NormInvariantDetector",
     "OneClassSVMDetector",

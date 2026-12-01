@@ -108,3 +108,19 @@ class TestSupervised:
         on_lattice = np.round(free / step) * step + rng.uniform(0, step, size=256)
         assert lattice_residue_statistic(on_lattice, step) < 1e-6
         assert lattice_residue_statistic(free, step) == pytest.approx(0.25, abs=0.02)
+
+
+class TestPerCoordinate:
+    def test_low_variance_detector_catches_a_small_move_of_a_constant_coordinate(self):
+        from analysis.detectors import DiagonalMahalanobisDetector, LowVarianceCoordinateDetector
+
+        rng = np.random.default_rng(0)
+        clean = unit(200, 64)
+        clean[:, 7] = 1e-5 + 1e-7 * rng.normal(size=200)
+        det = LowVarianceCoordinateDetector(n_coords=2).fit(clean[:100])
+        assert 7 in det.index_
+        moved = clean[100:].copy()
+        moved[:, 7] += 1e-4  # tiny for the vector, a thousand sigma for this coordinate
+        assert det.score(moved).min() > det.score(clean[100:]).max()
+        diag = DiagonalMahalanobisDetector().fit(clean[:100])
+        assert diag.score(moved).mean() > diag.score(clean[100:]).mean()

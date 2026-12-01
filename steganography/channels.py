@@ -143,6 +143,30 @@ def _gray_decode(g: np.ndarray) -> np.ndarray:
     return n
 
 
+def low_variance_coordinates(x: np.ndarray, n: int) -> tuple[int, ...]:
+    """Indices of the ``n`` coordinates with the smallest spread across the rows of ``x``.
+
+    Some models have a few coordinates that are almost constant over all
+    inputs. An encoder that moves them by an amount that is normal for
+    other coordinates makes them stand out to a per-coordinate test; an
+    encoder passes this set as ``exclude`` to leave them alone. The sender
+    estimates the set from its own cover vectors.
+    """
+    x = np.atleast_2d(np.asarray(x, dtype=np.float64))
+    if n <= 0:
+        return ()
+    return tuple(int(i) for i in np.sort(np.argsort(x.std(axis=0), kind="stable")[:n]))
+
+
+def _usable(dim: int, exclude: tuple[int, ...]) -> np.ndarray:
+    """Coordinates an encoder may modify, in increasing order."""
+    if not exclude:
+        return np.arange(dim)
+    mask = np.ones(dim, dtype=bool)
+    mask[list(exclude)] = False
+    return np.flatnonzero(mask)
+
+
 def _check_payload(bits: np.ndarray, capacity: int) -> np.ndarray:
     bits = np.asarray(bits, dtype=np.uint8).reshape(-1)
     if bits.size != capacity:
@@ -161,8 +185,10 @@ class ArcGivensChannel:
         bits_per_pair: Payload bits ``b`` carried by each rotated coordinate pair.
         eps: Half-width of the angle alphabet in radians. ``math.pi`` gives
             the full-circle alphabet of the original study.
-        num_pairs: Number ``K`` of disjoint pairs used; ``None`` uses all ``d // 2``.
+        num_pairs: Number ``K`` of disjoint pairs used; ``None`` uses all available pairs.
         gray: Gray-code cell indices so an error into a neighbouring cell costs one bit.
+        exclude: Coordinate indices that are never modified (see
+            ``low_variance_coordinates``).
 
     The decoder must be given the clean cover vector. The angular decision
     margin is ``eps / 2**b``: storage rounding and any error in the
@@ -173,21 +199,24 @@ class ArcGivensChannel:
     eps: float = 0.005
     num_pairs: int | None = None
     gray: bool = True
+    exclude: tuple[int, ...] = ()
 
     name = "arc_givens"
     blind = False
 
     def _k(self, dim: int) -> int:
-        k = dim // 2 if self.num_pairs is None else self.num_pairs
-        if not 0 < k <= dim // 2:
-            raise ValueError(f"num_pairs must be in 1..{dim // 2}, got {k}")
+        available = (dim - len(self.exclude)) // 2
+        k = available if self.num_pairs is None else self.num_pairs
+        if not 0 < k <= available:
+            raise ValueError(f"num_pairs must be in 1..{available}, got {k}")
         return k
 
     def capacity_bits(self, dim: int) -> int:
         return self._k(dim) * self.bits_per_pair
 
     def pairs(self, dim: int, key: bytes | str | int) -> tuple[np.ndarray, np.ndarray]:
-        perm = _keyed_rng(key, "arc-pairs", dim).permutation(dim)
+        usable = _usable(dim, self.exclude)
+        perm = usable[_keyed_rng(key, "arc-pairs", dim).permutation(usable.size)]
         k = self._k(dim)
         return perm[0 : 2 * k : 2], perm[1 : 2 * k : 2]
 
@@ -254,6 +283,8 @@ class QIMChannel:
             record. Insecure (every stego vector then lies on the same
             lattice); provided only to demonstrate that flaw.
         gray: Gray-code lattice indices.
+        exclude: Coordinate indices that are never modified and carry no
+            symbol (see ``low_variance_coordinates``).
 
     The step is defined relative to the vector's norm so that the decoder can
     recompute it from the stored vector; norm compensation keeps that norm
@@ -266,6 +297,7 @@ class QIMChannel:
     norm_compensation: str = "flip"
     shared_dither: bool = False
     gray: bool = True
+    exclude: tuple[int, ...] = ()
 
     name = "qim"
     blind = True
@@ -281,7 +313,7 @@ class QIMChannel:
         return self.levels.bit_length() - 1
 
     def capacity_bits(self, dim: int) -> int:
-        return dim * self.bits_per_coordinate
+        return (dim - len(self.exclude)) * self.bits_per_coordinate
 
     def _step(self, norm: float, dim: int) -> float:
         return self.delta_rel * math.sqrt(12.0 / dim) * norm
@@ -294,18 +326,20 @@ class QIMChannel:
         v = np.asarray(cover, dtype=np.float64)
         dim = v.shape[0]
         bits = _check_payload(bits, self.capacity_bits(dim))
+        usable = _usable(dim, self.exclude)
         norm = float(np.linalg.norm(v))
         step = self._step(norm, dim)
         cell = _bits_to_symbols(bits, self.bits_per_coordinate)
         if self.gray:
             cell = _gray_decode(cell)
-        offset = (self._dither(key, record_id, dim) + cell / self.levels) * step
-        y = np.round((v - offset) / step) * step + offset
+        offset = (self._dither(key, record_id, dim)[usable] + cell / self.levels) * step
+        y = v.copy()
+        y[usable] = np.round((v[usable] - offset) / step) * step + offset
         if self.norm_compensation == "flip":
-            y = self._restore_norm(y, norm, step)
+            y = self._restore_norm(y, norm, step, usable)
         return to_precision(y, self.precision)
 
-    def _restore_norm(self, y: np.ndarray, target_norm: float, step: float, max_moves: int = 400) -> np.ndarray:
+    def _restore_norm(self, y: np.ndarray, target_norm: float, step: float, usable: np.ndarray, max_moves: int = 400) -> np.ndarray:
         """Bring ``||y||`` back to ``target_norm`` with coset-preserving moves.
 
         Moving coordinate ``i`` by ``+-step`` keeps its lattice (hence its
@@ -316,7 +350,8 @@ class QIMChannel:
         storage precision.
         """
         y = y.copy()
-        used = np.zeros(y.shape[0], dtype=bool)
+        used = np.ones(y.shape[0], dtype=bool)
+        used[usable] = False  # excluded coordinates are never moved
         tol = target_norm**2 * 1e-12
         for _ in range(max_moves):
             err = target_norm**2 - float(self._stored_sq_norm(y))
@@ -350,9 +385,10 @@ class QIMChannel:
     ) -> np.ndarray:
         y = np.asarray(stored, dtype=np.float64)
         dim = y.shape[0]
+        usable = _usable(dim, self.exclude)
         step = self._step(float(np.linalg.norm(y)), dim)
-        dither = self._dither(key, record_id, dim) * step
-        cell = np.mod(np.rint((y - dither) / (step / self.levels)).astype(np.int64), self.levels)
+        dither = self._dither(key, record_id, dim)[usable] * step
+        cell = np.mod(np.rint((y[usable] - dither) / (step / self.levels)).astype(np.int64), self.levels)
         if self.gray:
             cell = _gray_encode(cell)
         return _symbols_to_bits(cell, self.bits_per_coordinate)

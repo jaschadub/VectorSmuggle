@@ -253,3 +253,28 @@ class TestPerturb:
         assert ch.legacy_delta("noise", 0.005, 3072) == pytest.approx(0.277, abs=1e-3)
         assert ch.legacy_delta("offset", 0.05, 3072) == pytest.approx(1.600, abs=1e-3)
         assert ch.legacy_delta("noise", 0.01, 768, norm=19.5) == pytest.approx(0.0142, abs=1e-4)
+
+
+class TestExclusion:
+    def test_low_variance_coordinates_finds_the_constant_ones(self):
+        x = unit_vectors(50, 64)
+        x[:, [5, 40]] = 1e-5 + 1e-7 * np.random.default_rng(0).normal(size=(50, 2))
+        assert set(ch.low_variance_coordinates(x, 2)) == {5, 40}
+        assert ch.low_variance_coordinates(x, 0) == ()
+
+    @pytest.mark.parametrize("make", [
+        lambda ex: ch.ArcGivensChannel(bits_per_pair=8, eps=0.01, exclude=ex),
+        lambda ex: ch.QIMChannel(delta_rel=0.01, levels=4, exclude=ex),
+    ])
+    def test_excluded_coordinates_are_untouched_and_roundtrip_is_exact(self, make):
+        covers = unit_vectors(5, 257)
+        exclude = (3, 100, 256)
+        channel = make(exclude)
+        payload, stego, _, decoded = roundtrip(channel, covers, storage="f32")
+        assert ch.bit_error_rate(payload, decoded) == 0.0
+        assert np.array_equal(stego[:, list(exclude)], covers[:, list(exclude)])
+        assert channel.capacity_bits(257) < make(()).capacity_bits(257) or channel.name == "arc_givens"
+
+    def test_capacity_accounts_for_exclusion(self):
+        assert ch.QIMChannel(levels=4, exclude=(1, 2)).capacity_bits(100) == 98 * 2
+        assert ch.ArcGivensChannel(bits_per_pair=10, exclude=(1, 2, 3)).capacity_bits(100) == 48 * 10
