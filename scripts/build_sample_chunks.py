@@ -78,7 +78,8 @@ def main() -> int:
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(out, indent=1, ensure_ascii=False))
     per_doc = Counter(c["source"] for c in out["chunks"])
-    print(f"{len(texts)} chunks from {len(per_doc)} documents; corpus hash {digest} ({'matches' if verified else 'DOES NOT MATCH'} {EXPECTED_HASH})")
+    verdict = "matches" if verified else "DOES NOT MATCH"
+    print(f"{len(texts)} chunks from {len(per_doc)} documents; corpus hash {digest} ({verdict} {EXPECTED_HASH})")
     for name, count in sorted(per_doc.items(), key=lambda kv: -kv[1]):
         print(f"  {count:3d}  {name}")
     return 0 if verified else 1
