@@ -30,8 +30,22 @@ Three channels are provided.
     storage precision. At the model's native precision the result stays on
     the same value grid as genuine output.
 
+``ProtectedSubspace`` wraps the arc or the QIM channel so that it only moves
+a vector inside the orthogonal complement of chosen directions (coordinate
+axes that are nearly constant in clean output, or the smallest-variance
+directions of the clean covariance). It is the encoder's answer to a detector
+that watches those directions.
+
+The blind channels derive a dither or a keystream per record. The decoder
+must be given the same ``record_id`` as the encoder, so the identifier has to
+be something the store returns unchanged; ``encode`` and ``decode`` refuse to
+run without one. The keyed generator is a stand-in for a stream cipher, not a
+cryptographic keystream.
+
 ``perturb`` implements the *perturbation classes* of the original study
-(noise, offset, scaling, sparse rotation) parameterised by relative
+(noise, offset, scaling, sparse rotation) and two classes that match the
+noise shape of the channels (multiplicative noise for low-bit embedding,
+dense small-angle rotation for the arc channel), parameterised by relative
 displacement ``||v' - v|| / ||v||``. They carry no payload; they exist to
 measure how small a change a detector can resolve.
 
@@ -156,6 +170,49 @@ def low_variance_coordinates(x: np.ndarray, n: int) -> tuple[int, ...]:
     if n <= 0:
         return ()
     return tuple(int(i) for i in np.sort(np.argsort(x.std(axis=0), kind="stable")[:n]))
+
+
+def minor_directions(x: np.ndarray, n: int) -> np.ndarray:
+    """The ``n`` directions along which the rows of ``x`` vary least, as orthonormal rows.
+
+    These are the eigenvectors of the covariance of ``x`` with the smallest
+    eigenvalues, smallest first. A model whose last layer imposes a linear
+    constraint (a constant coordinate sum, say) has a direction of almost no
+    variance that is not aligned with any single coordinate, so
+    ``low_variance_coordinates`` does not find it. An encoder hands the
+    result to ``ProtectedSubspace`` to leave those directions alone.
+
+    The covariance has full rank only with more rows than columns; with
+    fewer, its null space is an artefact of the sample and says nothing about
+    the model, so this raises ``ValueError``.
+    """
+    x = np.atleast_2d(np.asarray(x, dtype=np.float64))
+    rows, dim = x.shape
+    if rows <= dim:
+        raise ValueError(f"minor_directions needs more vectors than dimensions, got {rows} x {dim}")
+    if n <= 0:
+        return np.zeros((0, dim))
+    centred = x - x.mean(axis=0)
+    _, vectors = np.linalg.eigh(centred.T @ centred)  # eigenvalues in increasing order
+    return np.ascontiguousarray(vectors[:, : min(n, dim)].T)
+
+
+def axis_directions(dim: int, coordinates: tuple[int, ...] | list[int] | np.ndarray) -> np.ndarray:
+    """Unit vectors along the given coordinates, as rows (for ``ProtectedSubspace``)."""
+    coordinates = np.asarray(coordinates, dtype=np.int64).reshape(-1)
+    out = np.zeros((coordinates.size, dim))
+    out[np.arange(coordinates.size), coordinates] = 1.0
+    return out
+
+
+def _require_record_id(record_id: object, channel: str, purpose: str) -> None:
+    """Refuse to derive per-record key material without a record identifier.
+
+    With ``None`` every record would get the same dither or keystream: for
+    QIM that is the shared-lattice encoder, for low-bit a two-time pad.
+    """
+    if record_id is None:
+        raise ValueError(f"{channel} derives {purpose} per record: record_id is required (the decoder needs the same id)")
 
 
 def _usable(dim: int, exclude: tuple[int, ...]) -> np.ndarray:
@@ -289,6 +346,9 @@ class QIMChannel:
     The step is defined relative to the vector's norm so that the decoder can
     recompute it from the stored vector; norm compensation keeps that norm
     equal to the cover's.
+
+    ``record_id`` selects the dither and is required by ``encode`` and
+    ``decode`` (``ValueError`` on ``None``) unless ``shared_dither`` is set.
     """
 
     delta_rel: float = 0.01
@@ -318,11 +378,24 @@ class QIMChannel:
     def _step(self, norm: float, dim: int) -> float:
         return self.delta_rel * math.sqrt(12.0 / dim) * norm
 
+    def symbol_spacing(self, norm: float, dim: int) -> float:
+        """Distance between neighbouring points of the union of the ``M`` symbol lattices.
+
+        Each symbol has its own lattice of spacing ``step``; the lattices are
+        offset by ``step / M`` from one another, so a stored coordinate lies
+        on a lattice of spacing ``step / M`` whatever symbol it carries. This
+        is the spacing a key-free lattice test must use
+        (``analysis.detectors.supervised.lattice_residue_statistic``).
+        """
+        return self._step(norm, dim) / self.levels
+
     def _dither(self, key: bytes | str | int, record_id: object, dim: int) -> np.ndarray:
         context = "shared" if self.shared_dither else record_id
         return _keyed_rng(key, "qim-dither", context, dim).random(dim)
 
     def encode(self, cover: np.ndarray, bits: np.ndarray, key: bytes | str | int, record_id: object = None) -> np.ndarray:
+        if not self.shared_dither:
+            _require_record_id(record_id, "QIMChannel", "its dither")
         v = np.asarray(cover, dtype=np.float64)
         dim = v.shape[0]
         bits = _check_payload(bits, self.capacity_bits(dim))
@@ -383,6 +456,8 @@ class QIMChannel:
         record_id: object = None,
         cover: np.ndarray | None = None,
     ) -> np.ndarray:
+        if not self.shared_dither:
+            _require_record_id(record_id, "QIMChannel", "its dither")
         y = np.asarray(stored, dtype=np.float64)
         dim = y.shape[0]
         usable = _usable(dim, self.exclude)
@@ -404,7 +479,9 @@ class LowBitChannel:
             model's native precision (``native_precision(x)``) to stay on the
             grid of genuine output.
         whiten: XOR the payload with a keyed keystream so the written bits
-            are uniform whatever the payload is.
+            are uniform whatever the payload is. The keystream is derived
+            per record, so ``record_id`` is then required by ``encode`` and
+            ``decode`` (``ValueError`` on ``None``).
 
     The store must return exactly the bits that were written; a store that
     renormalises or narrows the type destroys this channel.
@@ -429,6 +506,8 @@ class LowBitChannel:
         return _keyed_rng(key, "lowbit-keystream", record_id, dim).integers(0, 1 << self.k, size=dim, dtype=np.int64)
 
     def encode(self, cover: np.ndarray, bits: np.ndarray, key: bytes | str | int, record_id: object = None) -> np.ndarray:
+        if self.whiten:
+            _require_record_id(record_id, "LowBitChannel", "its whitening keystream")
         ftype, utype, _ = _PRECISIONS[self.precision]
         v = np.asarray(cover, dtype=np.float64).astype(ftype)
         dim = v.shape[0]
@@ -448,6 +527,8 @@ class LowBitChannel:
         record_id: object = None,
         cover: np.ndarray | None = None,
     ) -> np.ndarray:
+        if self.whiten:
+            _require_record_id(record_id, "LowBitChannel", "its whitening keystream")
         ftype, utype, _ = _PRECISIONS[self.precision]
         y = np.asarray(stored, dtype=np.float64).astype(ftype)
         symbols = (y.view(utype).astype(np.uint64) & np.uint64((1 << self.k) - 1)).astype(np.int64)
@@ -456,7 +537,137 @@ class LowBitChannel:
         return _symbols_to_bits(symbols, self.k)
 
 
-Channel = ArcGivensChannel | QIMChannel | LowBitChannel
+class ProtectedSubspace:
+    """Run an arc or QIM channel inside the orthogonal complement of chosen directions.
+
+    Args:
+        channel: The inner ``ArcGivensChannel`` or ``QIMChannel``. It must not
+            round to a storage precision and must not exclude coordinates
+            itself (see below).
+        directions: Array of shape ``(r, d)``; each row is a direction the
+            stego vector may not move along. The rows need not be orthogonal
+            or of unit length; they are orthonormalised here. Use
+            ``axis_directions`` for coordinates to be left alone and
+            ``minor_directions`` for the low-variance directions of the
+            clean covariance, stacked with ``numpy.vstack``.
+
+    The vector is written in an orthonormal frame whose first ``r`` axes span
+    the protected directions. The inner channel sees only the other
+    ``d - r`` coordinates of that frame and the result is mapped back, so the
+    projection of the stego vector on every protected direction equals the
+    cover's up to float64 rounding, and so does the norm when the inner
+    channel preserves it. The capacity is the inner channel's at dimension
+    ``d - r``.
+
+    The frame is the one a Householder QR factorisation of the directions
+    gives (LAPACK ``geqrf`` through ``numpy.linalg.qr``): it differs from the
+    identity by a matrix of rank ``r``. Away from the protected directions a
+    frame coordinate is therefore almost a coordinate of the vector, which
+    largely keeps two properties of the inner channel: the shape of its
+    noise (the arc channel still moves a coordinate in proportion to its
+    partner), and the fact that rounding to a float type is a *relative*
+    error per coordinate, on which decoding small-radius pairs depends. The
+    second is not kept exactly: the rank-``r`` part spreads a little of the
+    rounding error over all frame coordinates. With axis directions only,
+    decoding after float16 storage is as exact as for the plain channel; with
+    a few dense directions added, the arc channel showed isolated bit errors
+    there (about 2e-5 on the 3,072-dimensional sample vectors) and QIM none.
+
+    What it does not do:
+
+    * It works in float64. A store that keeps a narrower type rounds the
+      result, which moves each protected projection by the rounding error
+      of that type; this cannot be avoided by an encoder that rounds last,
+      and it is visible on a direction whose clean spread is itself only
+      rounding error. For the same reason the inner QIM channel cannot do
+      its norm compensation on the storage grid.
+    * ``exclude`` of the inner channel would refer to frame coordinates, not
+      to coordinates of the stored vector, so it is rejected; pass the axes
+      as protected directions instead.
+    * Sender and receiver must hold the same directions, like the key. They
+      are a property of the model, estimated from clean vectors. "The same"
+      means the same rows in the same order (their sign and length do not
+      matter): the frame is built from the rows as given, not from the
+      subspace they span, so a receiver holding the rows in another order
+      decodes noise, and one holding its own estimate of several minor
+      directions from other clean vectors decodes with a bit error rate of
+      0.1 to 0.5 (measured on the second model of the study), in both cases
+      without any error being raised. A blind inner channel is therefore
+      blind only given this array as side information.
+    * The inner channel's displacement and decision margins are relative to
+      the part of the vector outside the protected directions. Protecting a
+      direction that carries much of the vector (the corpus mean, say)
+      lowers the displacement accordingly, and it makes the frame
+      coordinates differences of nearly equal numbers, for which a narrow
+      float type is no longer precise in relative terms: the arc channel
+      then loses bits at float16. Low-variance directions and near-constant
+      coordinates carry little of the vector and do not have this effect.
+    """
+
+    def __init__(self, channel: ArcGivensChannel | QIMChannel, directions: np.ndarray) -> None:
+        if not isinstance(channel, (ArcGivensChannel, QIMChannel)):
+            raise TypeError("ProtectedSubspace wraps an ArcGivensChannel or a QIMChannel")
+        if getattr(channel, "precision", None) is not None:
+            raise ValueError("the inner channel must not round (precision=None): round the wrapper's output with to_precision")
+        if channel.exclude:
+            raise ValueError("the inner channel must not exclude coordinates: add axis_directions(dim, exclude) to the directions")
+        rows = np.atleast_2d(np.asarray(directions, dtype=np.float64))
+        if rows.ndim != 2 or rows.shape[0] == 0:
+            raise ValueError("directions must be a non-empty array of shape (r, d)")
+        r, dim = rows.shape
+        if r > dim - 2:
+            raise ValueError(f"{r} protected directions leave no room for a channel in {dim} dimensions")
+        if not np.all(np.isfinite(rows)) or np.any(np.linalg.norm(rows, axis=1) == 0.0):
+            raise ValueError("directions must be finite and non-zero")
+        # Householder QR of the d x r matrix of directions. The first r columns of the
+        # d x d factor span the directions (also when they are linearly dependent, in
+        # which case some of those columns are spent on nothing); the rest span the complement.
+        frame, _ = np.linalg.qr(rows.T, mode="complete")
+        self.channel = channel
+        self.dim = int(dim)
+        self.n_protected = int(r)
+        self.directions = np.ascontiguousarray(frame[:, :r].T)
+        self._frame = frame
+        self.name = f"{channel.name}_protected"
+        self.blind = channel.blind
+
+    def __repr__(self) -> str:
+        return f"ProtectedSubspace({self.channel!r}, directions=<{self.n_protected} x {self.dim}>)"
+
+    def _split(self, vector: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Coordinates of ``vector`` in the frame: (protected part, part the inner channel may use)."""
+        v = np.asarray(vector, dtype=np.float64)
+        if v.shape != (self.dim,):
+            raise ValueError(f"expected a vector of dimension {self.dim}, got shape {v.shape}")
+        z = self._frame.T @ v
+        return z[: self.n_protected], z[self.n_protected :]
+
+    def capacity_bits(self, dim: int) -> int:
+        if dim != self.dim:
+            raise ValueError(f"directions were given for dimension {self.dim}, not {dim}")
+        return self.channel.capacity_bits(dim - self.n_protected)
+
+    def encode(self, cover: np.ndarray, bits: np.ndarray, key: bytes | str | int, record_id: object = None) -> np.ndarray:
+        kept, free = self._split(cover)
+        if np.linalg.norm(free) <= 1e-9 * math.hypot(np.linalg.norm(kept), np.linalg.norm(free)):
+            raise ValueError("the cover lies in the protected subspace: nothing is left to encode in")
+        moved = self.channel.encode(free, bits, key, record_id)
+        r = self.n_protected
+        return self._frame[:, :r] @ kept + self._frame[:, r:] @ moved
+
+    def decode(
+        self,
+        stored: np.ndarray,
+        key: bytes | str | int,
+        record_id: object = None,
+        cover: np.ndarray | None = None,
+    ) -> np.ndarray:
+        _, free = self._split(stored)
+        cover_free = None if cover is None else self._split(cover)[1]
+        return self.channel.decode(free, key, record_id, cover=cover_free)
+
+
+Channel = ArcGivensChannel | QIMChannel | LowBitChannel | ProtectedSubspace
 
 
 # --- batch helpers ---------------------------------------------------------
@@ -500,7 +711,7 @@ def bit_error_rate(sent: np.ndarray, received: np.ndarray) -> float:
 
 # --- perturbation classes (no payload) ---------------------------------------
 
-PERTURBATION_KINDS = ("gaussian", "uniform", "shared_offset", "scaling", "sparse_rotation")
+PERTURBATION_KINDS = ("gaussian", "uniform", "shared_offset", "scaling", "sparse_rotation", "multiplicative", "dense_rotation")
 
 
 def perturb(x: np.ndarray, kind: str, delta: float, rng: np.random.Generator, planes: int = 5) -> np.ndarray:
@@ -519,9 +730,30 @@ def perturb(x: np.ndarray, kind: str, delta: float, rng: np.random.Generator, pl
                              only ``2 * planes`` coordinates move, the largest
                              reachable displacement is ``2 * sqrt(energy in
                              those coordinates)`` and larger requests saturate.
+        ``multiplicative``   every element multiplied by ``1 + eta`` with
+                             ``eta`` independent and uniform on a symmetric
+                             interval. The change of a coordinate is
+                             proportional to the coordinate, which is the
+                             shape of low-bit embedding (a float's low
+                             mantissa bits are a bounded fraction of its value).
+        ``dense_rotation``   every coordinate is paired with another at
+                             random and each pair is rotated by ``+theta`` or
+                             ``-theta`` (independent signs, one magnitude per
+                             vector). The change of a coordinate is
+                             proportional to its partner and the norm is
+                             kept, which is the shape of ``ArcGivensChannel``
+                             with all pairs in use; the channel spreads its
+                             angles over ``[-eps, eps]`` instead of two values.
+                             Saturates at ``theta = pi`` (``delta = 2``; with
+                             an odd dimension one coordinate stays unpaired).
 
-    Every kind except ``sparse_rotation`` hits ``delta`` exactly for every
-    vector, so results are comparable across models, dimensions and norms.
+    ``gaussian``, ``uniform``, ``shared_offset``, ``scaling`` and
+    ``multiplicative`` hit ``delta`` exactly for every vector, and so does
+    ``dense_rotation`` below its saturation point, so results are comparable
+    across models, dimensions and norms. ``uniform`` is the class that
+    matches QIM: without the key, a QIM stego vector with a per-record
+    dither is its cover plus independent uniform noise one lattice step wide
+    (before norm compensation and rounding to the storage grid).
     """
     x = np.atleast_2d(np.asarray(x, dtype=np.float64))
     n, dim = x.shape
@@ -538,6 +770,26 @@ def perturb(x: np.ndarray, kind: str, delta: float, rng: np.random.Generator, pl
         # shrink or grow at random; only grow once shrinking would reach the origin
         signs = rng.choice([-1.0, 1.0], size=(n, 1)) if delta < 1.0 else np.ones((n, 1))
         return x * (1.0 + signs * delta)
+    if kind == "multiplicative":
+        move = x * rng.uniform(-1.0, 1.0, size=x.shape)
+        size = np.linalg.norm(move, axis=1, keepdims=True)
+        return x + move * (delta * norms / np.where(size > 0.0, size, 1.0))
+    if kind == "dense_rotation":
+        half = dim // 2
+        if half == 0:
+            return x.copy()
+        order = rng.permuted(np.tile(np.arange(dim), (n, 1)), axis=1)
+        i, j = order[:, :half], order[:, half : 2 * half]
+        xi, xj = np.take_along_axis(x, i, axis=1), np.take_along_axis(x, j, axis=1)
+        energy = np.sum(xi**2 + xj**2, axis=1, keepdims=True)
+        # ||v' - v||^2 = energy * (2 - 2 cos theta) = 4 * energy * sin(theta / 2)^2
+        half_sine = np.sqrt(np.divide((delta * norms) ** 2, 4.0 * energy, out=np.zeros_like(energy), where=energy > 0.0))
+        theta = 2.0 * np.arcsin(np.minimum(half_sine, 1.0)) * rng.choice([-1.0, 1.0], size=(n, half))
+        c, s = np.cos(theta), np.sin(theta)
+        out = x.copy()
+        np.put_along_axis(out, i, c * xi - s * xj, axis=1)
+        np.put_along_axis(out, j, s * xi + c * xj, axis=1)
+        return out
     if kind == "sparse_rotation":
         out = x.copy()
         for row in range(n):
