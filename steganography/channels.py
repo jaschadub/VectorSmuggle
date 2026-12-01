@@ -499,7 +499,8 @@ def perturb(x: np.ndarray, kind: str, delta: float, rng: np.random.Generator, pl
         direction /= np.linalg.norm(direction)
         return x + delta * norms * direction
     if kind == "scaling":
-        signs = rng.choice([-1.0, 1.0], size=(n, 1))
+        # shrink or grow at random; only grow once shrinking would reach the origin
+        signs = rng.choice([-1.0, 1.0], size=(n, 1)) if delta < 1.0 else np.ones((n, 1))
         return x * (1.0 + signs * delta)
     if kind == "sparse_rotation":
         out = x.copy()

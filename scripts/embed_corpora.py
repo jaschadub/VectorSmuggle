@@ -229,7 +229,7 @@ def main() -> int:
     )
     parser.add_argument("--cache-dir", type=Path, default=PROJECT_ROOT / "data" / "corpora", dest="cache_dir")
     parser.add_argument(
-        "--sample-chunks", type=Path, default=PROJECT_ROOT / "data" / "corpora" / "sample_chunks.json",
+        "--sample-chunks", type=Path, default=PROJECT_ROOT / "results" / "empirical" / "20260505_144136" / "sample_chunks.json",
         dest="sample_chunks", help="JSON produced by build_sample_chunks.py (needed for the 'sample' corpus).",
     )
     parser.add_argument("--queries", action="store_true", help="Also embed BEIR test queries and save qrels.")
