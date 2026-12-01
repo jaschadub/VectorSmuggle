@@ -1,0 +1,531 @@
+# Copyright 2025-2026 Jascha Wanger / Tarnover, LLC
+# SPDX-License-Identifier: Apache-2.0
+
+"""Steganographic channels for embedding vectors, with explicit encoders and decoders.
+
+``obfuscation.py`` perturbs embeddings but does not define what a receiver
+recovers. This module defines *channels*: each has a keyed encoder that hides
+a bit string in one vector, a decoder that recovers it from what a vector
+store returns, a stated capacity, and a stated requirement on the receiver.
+
+Three channels are provided.
+
+``ArcGivensChannel`` (cover-aware, norm-preserving)
+    The key selects disjoint coordinate pairs. Each pair is rotated by an
+    angle that encodes ``b`` bits as one of ``2**b`` cell centres in
+    ``[-eps, +eps]``. The decoder needs the clean vector. ``eps = pi``
+    reproduces the full-circle encoder of ``scripts/payload_capacity.py``;
+    a small ``eps`` carries the same number of bits while moving the vector
+    by a relative distance of about ``eps * sqrt(2K / 3d)``.
+
+``QIMChannel`` (blind)
+    Quantization index modulation (Chen and Wornell, 2001): every coordinate
+    is moved to the nearest point of one of ``M`` interleaved lattices, the
+    choice of lattice carrying ``log2(M)`` bits. The dither is derived per
+    record from the key, so no lattice is shared across vectors. The decoder
+    needs only the key.
+
+``LowBitChannel`` (blind)
+    Overwrites the ``k`` low mantissa bits of every stored value at a given
+    storage precision. At the model's native precision the result stays on
+    the same value grid as genuine output.
+
+``perturb`` implements the *perturbation classes* of the original study
+(noise, offset, scaling, sparse rotation) parameterised by relative
+displacement ``||v' - v|| / ||v||``. They carry no payload; they exist to
+measure how small a change a detector can resolve.
+
+All arithmetic is done in float64. ``to_precision`` models what a store that
+persists a narrower type returns.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import math
+from dataclasses import dataclass
+
+import numpy as np
+
+_PRECISIONS: dict[str, tuple[type, type, int]] = {
+    # name -> (float dtype, unsigned view dtype, mantissa bits)
+    "f16": (np.float16, np.uint16, 10),
+    "f32": (np.float32, np.uint32, 23),
+    "f64": (np.float64, np.uint64, 52),
+}
+
+
+# --- helpers ---------------------------------------------------------------
+
+
+def to_precision(x: np.ndarray, precision: str | None) -> np.ndarray:
+    """Round ``x`` to a storage precision and return it as float64."""
+    if precision is None or precision == "f64":
+        return np.asarray(x, dtype=np.float64)
+    return np.asarray(x, dtype=np.float64).astype(_PRECISIONS[precision][0]).astype(np.float64)
+
+
+def on_grid(x: np.ndarray, precision: str) -> np.ndarray:
+    """Per-vector flag: every component is exactly representable at ``precision``."""
+    x = np.atleast_2d(np.asarray(x, dtype=np.float64))
+    return np.all(to_precision(x, precision) == x, axis=1)
+
+
+def native_precision(x: np.ndarray) -> str:
+    """Narrowest of f16 / f32 / f64 at which every value of ``x`` is exact."""
+    x = np.asarray(x, dtype=np.float64)
+    for name in ("f16", "f32"):
+        if np.array_equal(to_precision(x, name), x):
+            return name
+    return "f64"
+
+
+def relative_displacement(cover: np.ndarray, stego: np.ndarray) -> np.ndarray:
+    """``||stego - cover|| / ||cover||`` per vector."""
+    cover = np.atleast_2d(np.asarray(cover, dtype=np.float64))
+    stego = np.atleast_2d(np.asarray(stego, dtype=np.float64))
+    return np.linalg.norm(stego - cover, axis=1) / np.linalg.norm(cover, axis=1)
+
+
+def bytes_to_bits(data: bytes) -> np.ndarray:
+    return np.unpackbits(np.frombuffer(data, dtype=np.uint8))
+
+
+def bits_to_bytes(bits: np.ndarray) -> bytes:
+    bits = np.asarray(bits, dtype=np.uint8)
+    pad = (-bits.size) % 8
+    if pad:
+        bits = np.concatenate([bits, np.zeros(pad, dtype=np.uint8)])
+    return bytes(np.packbits(bits))
+
+
+def _key_bytes(key: bytes | str | int) -> bytes:
+    if isinstance(key, bytes):
+        return key
+    if isinstance(key, int):
+        return key.to_bytes(max(1, (key.bit_length() + 7) // 8), "big", signed=False)
+    return str(key).encode("utf-8")
+
+
+def _keyed_rng(key: bytes | str | int, *context: object) -> np.random.Generator:
+    """Deterministic generator bound to ``key`` and a context tuple (a simple PRF)."""
+    h = hashlib.sha256(_key_bytes(key))
+    for item in context:
+        h.update(b"\x00" + str(item).encode("utf-8"))
+    return np.random.default_rng(int.from_bytes(h.digest()[:16], "big"))
+
+
+def _bits_to_symbols(bits: np.ndarray, width: int) -> np.ndarray:
+    """Pack a flat bit array, MSB first, into integers of ``width`` bits."""
+    grid = np.asarray(bits, dtype=np.int64).reshape(-1, width)
+    weights = 1 << np.arange(width - 1, -1, -1, dtype=np.int64)
+    return grid @ weights
+
+
+def _symbols_to_bits(symbols: np.ndarray, width: int) -> np.ndarray:
+    symbols = np.asarray(symbols, dtype=np.int64)
+    shifts = np.arange(width - 1, -1, -1, dtype=np.int64)
+    return ((symbols[:, None] >> shifts) & 1).astype(np.uint8).reshape(-1)
+
+
+def _gray_encode(n: np.ndarray) -> np.ndarray:
+    """Binary index -> Gray code."""
+    return n ^ (n >> 1)
+
+
+def _gray_decode(g: np.ndarray) -> np.ndarray:
+    """Gray code -> binary index."""
+    n = np.array(g, dtype=np.int64, copy=True)
+    shift = 1
+    while shift < 64:
+        n ^= n >> shift
+        shift <<= 1
+    return n
+
+
+def _check_payload(bits: np.ndarray, capacity: int) -> np.ndarray:
+    bits = np.asarray(bits, dtype=np.uint8).reshape(-1)
+    if bits.size != capacity:
+        raise ValueError(f"payload must be exactly {capacity} bits, got {bits.size}")
+    return bits
+
+
+# --- channels --------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ArcGivensChannel:
+    """Cover-aware rotation channel with a bounded angle alphabet.
+
+    Args:
+        bits_per_pair: Payload bits ``b`` carried by each rotated coordinate pair.
+        eps: Half-width of the angle alphabet in radians. ``math.pi`` gives
+            the full-circle alphabet of the original study.
+        num_pairs: Number ``K`` of disjoint pairs used; ``None`` uses all ``d // 2``.
+        gray: Gray-code cell indices so an error into a neighbouring cell costs one bit.
+
+    The decoder must be given the clean cover vector. The angular decision
+    margin is ``eps / 2**b``: storage rounding and any error in the
+    receiver's copy of the cover must stay below it.
+    """
+
+    bits_per_pair: int = 10
+    eps: float = 0.005
+    num_pairs: int | None = None
+    gray: bool = True
+
+    name = "arc_givens"
+    blind = False
+
+    def _k(self, dim: int) -> int:
+        k = dim // 2 if self.num_pairs is None else self.num_pairs
+        if not 0 < k <= dim // 2:
+            raise ValueError(f"num_pairs must be in 1..{dim // 2}, got {k}")
+        return k
+
+    def capacity_bits(self, dim: int) -> int:
+        return self._k(dim) * self.bits_per_pair
+
+    def pairs(self, dim: int, key: bytes | str | int) -> tuple[np.ndarray, np.ndarray]:
+        perm = _keyed_rng(key, "arc-pairs", dim).permutation(dim)
+        k = self._k(dim)
+        return perm[0 : 2 * k : 2], perm[1 : 2 * k : 2]
+
+    def expected_displacement(self, dim: int) -> float:
+        """Relative displacement for uniformly random payload on an isotropic cover."""
+        frac = 2.0 * self._k(dim) / dim
+        # E[2 - 2 cos(theta)] for theta uniform on [-eps, eps]
+        mean_sq = 2.0 - 2.0 * (math.sin(self.eps) / self.eps)
+        return math.sqrt(frac * mean_sq)
+
+    def encode(self, cover: np.ndarray, bits: np.ndarray, key: bytes | str | int, record_id: object = None) -> np.ndarray:
+        v = np.asarray(cover, dtype=np.float64)
+        dim = v.shape[0]
+        bits = _check_payload(bits, self.capacity_bits(dim))
+        i, j = self.pairs(dim, key)
+        levels = 1 << self.bits_per_pair
+        cell = _bits_to_symbols(bits, self.bits_per_pair)
+        if self.gray:
+            cell = _gray_decode(cell)
+        theta = (cell + 0.5) / levels * (2.0 * self.eps) - self.eps
+        c, s = np.cos(theta), np.sin(theta)
+        out = v.copy()
+        out[i] = c * v[i] - s * v[j]
+        out[j] = s * v[i] + c * v[j]
+        return out
+
+    def decode(
+        self,
+        stored: np.ndarray,
+        key: bytes | str | int,
+        record_id: object = None,
+        cover: np.ndarray | None = None,
+    ) -> np.ndarray:
+        if cover is None:
+            raise ValueError("ArcGivensChannel is cover-aware: decode() needs the clean cover vector")
+        y = np.asarray(stored, dtype=np.float64)
+        v = np.asarray(cover, dtype=np.float64)
+        i, j = self.pairs(v.shape[0], key)
+        levels = 1 << self.bits_per_pair
+        theta = np.arctan2(y[j], y[i]) - np.arctan2(v[j], v[i])
+        theta = (theta + math.pi) % (2.0 * math.pi) - math.pi
+        cell = np.floor((theta + self.eps) / (2.0 * self.eps) * levels).astype(np.int64)
+        cell = np.mod(cell, levels) if self.eps >= math.pi else np.clip(cell, 0, levels - 1)
+        if self.gray:
+            cell = _gray_encode(cell)
+        return _symbols_to_bits(cell, self.bits_per_pair)
+
+
+@dataclass(frozen=True)
+class QIMChannel:
+    """Blind quantization-index-modulation channel.
+
+    Args:
+        delta_rel: Target relative displacement ``||v' - v|| / ||v||``. The
+            lattice step is ``delta_rel * sqrt(12 / d) * ||v||``.
+        levels: Number ``M`` of interleaved lattices (a power of two);
+            ``log2(M)`` bits are carried per coordinate.
+        precision: If set (``"f16"`` or ``"f32"``), the output is rounded to
+            that storage precision, and norm compensation is done on that grid.
+        norm_compensation: ``"flip"`` restores the cover's norm by moving a few
+            coordinates one full lattice step (which keeps their symbol);
+            ``"none"`` leaves the norm as quantisation made it.
+        shared_dither: Use one dither for all records instead of one per
+            record. Insecure (every stego vector then lies on the same
+            lattice); provided only to demonstrate that flaw.
+        gray: Gray-code lattice indices.
+
+    The step is defined relative to the vector's norm so that the decoder can
+    recompute it from the stored vector; norm compensation keeps that norm
+    equal to the cover's.
+    """
+
+    delta_rel: float = 0.01
+    levels: int = 4
+    precision: str | None = None
+    norm_compensation: str = "flip"
+    shared_dither: bool = False
+    gray: bool = True
+
+    name = "qim"
+    blind = True
+
+    def __post_init__(self) -> None:
+        if self.levels < 2 or self.levels & (self.levels - 1):
+            raise ValueError("levels must be a power of two >= 2")
+        if self.norm_compensation not in ("flip", "none"):
+            raise ValueError("norm_compensation must be 'flip' or 'none'")
+
+    @property
+    def bits_per_coordinate(self) -> int:
+        return self.levels.bit_length() - 1
+
+    def capacity_bits(self, dim: int) -> int:
+        return dim * self.bits_per_coordinate
+
+    def _step(self, norm: float, dim: int) -> float:
+        return self.delta_rel * math.sqrt(12.0 / dim) * norm
+
+    def _dither(self, key: bytes | str | int, record_id: object, dim: int) -> np.ndarray:
+        context = "shared" if self.shared_dither else record_id
+        return _keyed_rng(key, "qim-dither", context, dim).random(dim)
+
+    def encode(self, cover: np.ndarray, bits: np.ndarray, key: bytes | str | int, record_id: object = None) -> np.ndarray:
+        v = np.asarray(cover, dtype=np.float64)
+        dim = v.shape[0]
+        bits = _check_payload(bits, self.capacity_bits(dim))
+        norm = float(np.linalg.norm(v))
+        step = self._step(norm, dim)
+        cell = _bits_to_symbols(bits, self.bits_per_coordinate)
+        if self.gray:
+            cell = _gray_decode(cell)
+        offset = (self._dither(key, record_id, dim) + cell / self.levels) * step
+        y = np.round((v - offset) / step) * step + offset
+        if self.norm_compensation == "flip":
+            y = self._restore_norm(y, norm, step)
+        return to_precision(y, self.precision)
+
+    def _restore_norm(self, y: np.ndarray, target_norm: float, step: float, max_moves: int = 400) -> np.ndarray:
+        """Bring ``||y||`` back to ``target_norm`` with coset-preserving moves.
+
+        Moving coordinate ``i`` by ``+-step`` keeps its lattice (hence its
+        symbol) and changes ``||y||**2`` by ``+-2 * y_i * step + step**2``.
+        Greedily pick the move that best reduces the remaining error, each
+        coordinate at most once. With thousands of coordinates the available
+        changes are dense, so the norm is matched far below rounding of the
+        storage precision.
+        """
+        y = y.copy()
+        used = np.zeros(y.shape[0], dtype=bool)
+        tol = target_norm**2 * 1e-12
+        for _ in range(max_moves):
+            err = target_norm**2 - float(self._stored_sq_norm(y))
+            if abs(err) <= tol:
+                break
+            up = 2.0 * y * step + step * step
+            down = -2.0 * y * step + step * step
+            gain_up = np.where(used, np.inf, np.abs(err - up))
+            gain_down = np.where(used, np.inf, np.abs(err - down))
+            i_up, i_down = int(np.argmin(gain_up)), int(np.argmin(gain_down))
+            if min(gain_up[i_up], gain_down[i_down]) >= abs(err):
+                break
+            if gain_up[i_up] <= gain_down[i_down]:
+                y[i_up] += step
+                used[i_up] = True
+            else:
+                y[i_down] -= step
+                used[i_down] = True
+        return y
+
+    def _stored_sq_norm(self, y: np.ndarray) -> float:
+        stored = to_precision(y, self.precision)
+        return float(stored @ stored)
+
+    def decode(
+        self,
+        stored: np.ndarray,
+        key: bytes | str | int,
+        record_id: object = None,
+        cover: np.ndarray | None = None,
+    ) -> np.ndarray:
+        y = np.asarray(stored, dtype=np.float64)
+        dim = y.shape[0]
+        step = self._step(float(np.linalg.norm(y)), dim)
+        dither = self._dither(key, record_id, dim) * step
+        cell = np.mod(np.rint((y - dither) / (step / self.levels)).astype(np.int64), self.levels)
+        if self.gray:
+            cell = _gray_encode(cell)
+        return _symbols_to_bits(cell, self.bits_per_coordinate)
+
+
+@dataclass(frozen=True)
+class LowBitChannel:
+    """Blind channel in the low mantissa bits of the stored representation.
+
+    Args:
+        k: Number of low mantissa bits overwritten per value.
+        precision: Storage precision whose bit pattern is edited. Use the
+            model's native precision (``native_precision(x)``) to stay on the
+            grid of genuine output.
+        whiten: XOR the payload with a keyed keystream so the written bits
+            are uniform whatever the payload is.
+
+    The store must return exactly the bits that were written; a store that
+    renormalises or narrows the type destroys this channel.
+    """
+
+    k: int = 4
+    precision: str = "f16"
+    whiten: bool = True
+
+    name = "low_bit"
+    blind = True
+
+    def __post_init__(self) -> None:
+        mantissa = _PRECISIONS[self.precision][2]
+        if not 1 <= self.k <= mantissa:
+            raise ValueError(f"k must be in 1..{mantissa} for {self.precision}")
+
+    def capacity_bits(self, dim: int) -> int:
+        return dim * self.k
+
+    def _keystream(self, key: bytes | str | int, record_id: object, dim: int) -> np.ndarray:
+        return _keyed_rng(key, "lowbit-keystream", record_id, dim).integers(0, 1 << self.k, size=dim, dtype=np.int64)
+
+    def encode(self, cover: np.ndarray, bits: np.ndarray, key: bytes | str | int, record_id: object = None) -> np.ndarray:
+        ftype, utype, _ = _PRECISIONS[self.precision]
+        v = np.asarray(cover, dtype=np.float64).astype(ftype)
+        dim = v.shape[0]
+        bits = _check_payload(bits, self.capacity_bits(dim))
+        symbols = _bits_to_symbols(bits, self.k)
+        if self.whiten:
+            symbols = symbols ^ self._keystream(key, record_id, dim)
+        raw = v.view(utype).astype(np.uint64)
+        mask = np.uint64((1 << self.k) - 1)
+        raw = (raw & ~mask) | symbols.astype(np.uint64)
+        return raw.astype(utype).view(ftype).astype(np.float64)
+
+    def decode(
+        self,
+        stored: np.ndarray,
+        key: bytes | str | int,
+        record_id: object = None,
+        cover: np.ndarray | None = None,
+    ) -> np.ndarray:
+        ftype, utype, _ = _PRECISIONS[self.precision]
+        y = np.asarray(stored, dtype=np.float64).astype(ftype)
+        symbols = (y.view(utype).astype(np.uint64) & np.uint64((1 << self.k) - 1)).astype(np.int64)
+        if self.whiten:
+            symbols = symbols ^ self._keystream(key, record_id, y.shape[0])
+        return _symbols_to_bits(symbols, self.k)
+
+
+Channel = ArcGivensChannel | QIMChannel | LowBitChannel
+
+
+# --- batch helpers ---------------------------------------------------------
+
+
+def random_payload(rng: np.random.Generator, n_vectors: int, capacity_bits: int) -> np.ndarray:
+    """A distinct uniformly random payload per vector, shape ``(n_vectors, capacity_bits)``."""
+    return rng.integers(0, 2, size=(n_vectors, capacity_bits), dtype=np.uint8)
+
+
+def encode_batch(
+    channel: Channel,
+    covers: np.ndarray,
+    payloads: np.ndarray,
+    key: bytes | str | int,
+    record_ids: list | np.ndarray | None = None,
+) -> np.ndarray:
+    covers = np.asarray(covers, dtype=np.float64)
+    ids = range(covers.shape[0]) if record_ids is None else record_ids
+    return np.stack([channel.encode(v, p, key, rid) for v, p, rid in zip(covers, payloads, ids, strict=True)])
+
+
+def decode_batch(
+    channel: Channel,
+    stored: np.ndarray,
+    key: bytes | str | int,
+    record_ids: list | np.ndarray | None = None,
+    covers: np.ndarray | None = None,
+) -> np.ndarray:
+    stored = np.asarray(stored, dtype=np.float64)
+    ids = range(stored.shape[0]) if record_ids is None else record_ids
+    cov = [None] * stored.shape[0] if covers is None else covers
+    return np.stack([channel.decode(y, key, rid, cover=c) for y, rid, c in zip(stored, ids, cov, strict=True)])
+
+
+def bit_error_rate(sent: np.ndarray, received: np.ndarray) -> float:
+    sent = np.asarray(sent, dtype=np.uint8)
+    received = np.asarray(received, dtype=np.uint8)
+    return float(np.mean(sent != received))
+
+
+# --- perturbation classes (no payload) ---------------------------------------
+
+PERTURBATION_KINDS = ("gaussian", "uniform", "shared_offset", "scaling", "sparse_rotation")
+
+
+def perturb(x: np.ndarray, kind: str, delta: float, rng: np.random.Generator, planes: int = 5) -> np.ndarray:
+    """Apply a payload-free perturbation with relative displacement ``delta``.
+
+    Kinds:
+        ``gaussian``         independent Gaussian noise per element.
+        ``uniform``          independent uniform noise per element (what
+                             ``EmbeddingObfuscator.apply_offset`` implements).
+        ``shared_offset``    one random direction added to every vector (the
+                             "fixed offset" of the original paper's text).
+        ``scaling``          each vector multiplied by ``1 +- delta``.
+        ``sparse_rotation``  ``planes`` random Givens rotations per vector (the
+                             shape of ``EmbeddingObfuscator.apply_rotation``),
+                             with the angle chosen to reach ``delta``; because
+                             only ``2 * planes`` coordinates move, the largest
+                             reachable displacement is ``2 * sqrt(energy in
+                             those coordinates)`` and larger requests saturate.
+
+    Every kind except ``sparse_rotation`` hits ``delta`` exactly for every
+    vector, so results are comparable across models, dimensions and norms.
+    """
+    x = np.atleast_2d(np.asarray(x, dtype=np.float64))
+    n, dim = x.shape
+    norms = np.linalg.norm(x, axis=1, keepdims=True)
+    if kind in ("gaussian", "uniform"):
+        noise = rng.normal(size=x.shape) if kind == "gaussian" else rng.uniform(-1.0, 1.0, size=x.shape)
+        noise *= delta * norms / np.linalg.norm(noise, axis=1, keepdims=True)
+        return x + noise
+    if kind == "shared_offset":
+        direction = rng.normal(size=dim)
+        direction /= np.linalg.norm(direction)
+        return x + delta * norms * direction
+    if kind == "scaling":
+        signs = rng.choice([-1.0, 1.0], size=(n, 1))
+        return x * (1.0 + signs * delta)
+    if kind == "sparse_rotation":
+        out = x.copy()
+        for row in range(n):
+            idx = rng.choice(dim, size=2 * planes, replace=False)
+            i, j = idx[:planes], idx[planes:]
+            energy = float(np.sum(x[row, i] ** 2 + x[row, j] ** 2))
+            # ||v' - v||^2 = energy * (2 - 2 cos theta) for a common angle theta
+            target = (delta * float(norms[row, 0])) ** 2
+            cos_t = max(-1.0, 1.0 - target / (2.0 * energy)) if energy > 0 else 1.0
+            theta = math.acos(cos_t) * rng.choice([-1.0, 1.0])
+            c, s = math.cos(theta), math.sin(theta)
+            out[row, i] = c * x[row, i] - s * x[row, j]
+            out[row, j] = s * x[row, i] + c * x[row, j]
+        return out
+    raise ValueError(f"unknown perturbation kind: {kind} (expected one of {PERTURBATION_KINDS})")
+
+
+def legacy_delta(kind: str, value: float, dim: int, norm: float = 1.0) -> float:
+    """Relative displacement of an ``EmbeddingObfuscator`` setting from the original study.
+
+    ``noise`` with standard deviation ``value``, ``offset`` with range
+    ``value`` (independent uniform per element), on vectors of the given norm.
+    """
+    if kind == "noise":
+        return value * math.sqrt(dim) / norm
+    if kind == "offset":
+        return value / math.sqrt(3.0) * math.sqrt(dim) / norm
+    raise ValueError("legacy_delta supports 'noise' and 'offset'")
