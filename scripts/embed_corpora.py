@@ -45,6 +45,7 @@ import logging
 import os
 import sys
 import time
+import urllib.error
 import urllib.request
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -153,19 +154,37 @@ def load_sample_chunks(path: Path) -> list[dict]:
 # --- embedding -------------------------------------------------------------
 
 
+TRUNCATED: list[int] = []  # lengths of texts that had to be shortened to fit a model's context
+
+
 def _ollama_embed_one(host: str, model: str, text: str, num_thread: int | None = None) -> list[float]:
-    payload: dict = {"model": model, "prompt": text}
-    if num_thread:
-        payload["options"] = {"num_thread": num_thread}
-    body = json.dumps(payload).encode()
-    req = urllib.request.Request(
-        f"{host}/api/embeddings", data=body, headers={"Content-Type": "application/json"}
-    )
+    """Embed one text through Ollama's legacy endpoint.
+
+    That endpoint does not truncate: a text longer than the model's context
+    (256 tokens for all-minilm) is rejected. Such a text is shortened by 20%
+    at a time until it fits, and the event is recorded in ``TRUNCATED``.
+    """
     last: Exception | None = None
-    for attempt in range(4):
+    original_len = len(text)
+    for attempt in range(12):
+        payload: dict = {"model": model, "prompt": text}
+        if num_thread:
+            payload["options"] = {"num_thread": num_thread}
+        req = urllib.request.Request(
+            f"{host}/api/embeddings", data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"}
+        )
         try:
             with urllib.request.urlopen(req, timeout=300) as resp:
+                if len(text) != original_len:
+                    TRUNCATED.append(original_len)
                 return json.loads(resp.read())["embedding"]
+        except urllib.error.HTTPError as e:
+            last = e
+            detail = e.read().decode("utf-8", "replace")
+            if "exceeds the context length" in detail:
+                text = text[: max(16, int(len(text) * 0.8))]
+                continue
+            time.sleep(1.5 * (attempt + 1))
         except Exception as e:  # noqa: BLE001 - retry any transport error
             last = e
             time.sleep(1.5 * (attempt + 1))
@@ -277,11 +296,14 @@ def main() -> int:
                 args.workers, args.num_thread,
             )
             norms = np.linalg.norm(emb, axis=1)
+            if TRUNCATED:
+                log.warning("%s / %s: %d texts shortened to fit the model context", corpus, model, len(TRUNCATED))
             entry = {
                 "corpus": corpus, "model": model, "n_chunks": int(emb.shape[0]), "n_docs": n_docs,
                 "dim": int(emb.shape[1]), "norm_mean": float(norms.mean()), "norm_std": float(norms.std()),
-                "seconds": round(time.perf_counter() - t0, 1),
+                "seconds": round(time.perf_counter() - t0, 1), "n_texts_shortened_this_run": len(TRUNCATED),
             }
+            TRUNCATED.clear()
             if queries:
                 qemb = embed_texts(
                     host, model, [q["text"] for q in queries], args.cache_dir / f"qemb_{corpus}_{safe}.npy",
