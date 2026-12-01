@@ -14,11 +14,12 @@ peer-review-friendly comparison baselines for steganographic evasion claims.
 
 ``invariants`` holds checks that need no density model (norm, value grid),
 ``geometry`` the usual stronger baselines for embedding spaces (k-nearest
-neighbour distance, Mahalanobis distance in a PCA subspace), and
-``supervised`` the scheme-aware steganalysis test and the re-embedding check.
+neighbour distance, Mahalanobis distance in a PCA subspace, z-scores along
+the smallest-variance directions), and ``supervised`` the scheme-aware
+steganalysis test and the re-embedding check.
 """
 
-from .geometry import KNNDistanceDetector, MahalanobisPCADetector
+from .geometry import KNNDistanceDetector, MahalanobisPCADetector, MinorDirectionDetector
 from .invariants import (
     DiagonalMahalanobisDetector,
     LowVarianceCoordinateDetector,
@@ -34,6 +35,7 @@ __all__ = [
     "KNNDistanceDetector",
     "LowVarianceCoordinateDetector",
     "MahalanobisPCADetector",
+    "MinorDirectionDetector",
     "NormInvariantDetector",
     "OneClassSVMDetector",
     "PrecisionGridDetector",

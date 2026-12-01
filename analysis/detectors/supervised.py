@@ -28,6 +28,10 @@ from sklearn.preprocessing import StandardScaler
 
 _FLOAT_VIEWS = {"f16": (np.float16, np.uint16, 10), "f32": (np.float32, np.uint32, 23)}
 
+# columns of ``steganalysis_features`` that ``cross_validated_auc`` recomputes per fold
+_NORM_COLUMN = 0
+_NORM_DEVIATION_COLUMN = 1
+
 
 def reembedding_score(stored: np.ndarray, recomputed: np.ndarray) -> np.ndarray:
     """Relative distance between each stored vector and the model's recomputed output."""
@@ -36,13 +40,30 @@ def reembedding_score(stored: np.ndarray, recomputed: np.ndarray) -> np.ndarray:
     return np.linalg.norm(stored - recomputed, axis=1) / np.linalg.norm(recomputed, axis=1)
 
 
-def steganalysis_features(x: np.ndarray, precision: str | None = None, low_bits: int = 4) -> np.ndarray:
+def steganalysis_features(
+    x: np.ndarray,
+    precision: str | None = None,
+    low_bits: int = 4,
+    reference_norm: float = 1.0,
+) -> np.ndarray:
     """Per-vector summary features a scheme-aware analyst would look at.
 
-    * norm and simple moments of the component distribution;
+    * norm, its distance from ``reference_norm``, and simple moments of the
+      component distribution;
     * histogram of the ``low_bits`` low mantissa bits at ``precision`` (the
       natural place for low-bit and coarse-lattice embedding to show up);
     * counts of exact zeros, repeated values and off-grid components.
+
+    Every feature is a function of the one vector and of the arguments, never
+    of the other rows of ``x``: a vector gets the same features whatever
+    batch it is in. ``reference_norm`` is the norm clean output is expected to
+    have. The default suits a model that L2-normalises; for any other model
+    pass a constant estimated on clean *training* vectors (their median
+    norm), as ``cross_validated_auc`` does within each fold.
+
+    The set has no per-coordinate, minor-direction or arithmetic feature;
+    those tests are separate detectors (``LowVarianceCoordinateDetector``,
+    ``MinorDirectionDetector``, ``analysis.detectors.arithmetic``).
     """
     x = np.asarray(x, dtype=np.float64)
     n, dim = x.shape
@@ -51,7 +72,7 @@ def steganalysis_features(x: np.ndarray, precision: str | None = None, low_bits:
     std = centred.std(axis=1) + 1e-300
     feats = [
         norms,
-        np.abs(norms - np.median(norms)),
+        np.abs(norms - reference_norm),
         x.mean(axis=1),
         std,
         (centred**3).mean(axis=1) / std**3,
@@ -103,6 +124,11 @@ def cross_validated_auc(
     produced with keys that differ per record, so test keys are never seen
     in training.
 
+    With ``kind="gbt_features"`` the reference norm of
+    ``steganalysis_features`` is the median norm of the clean vectors of the
+    training folds, so no statistic of a held-out vector, clean or stego,
+    enters the features of another.
+
     Returns the AUC pooled over held-out folds and the per-fold spread.
     """
     clean = np.asarray(clean, dtype=np.float64)
@@ -119,6 +145,10 @@ def cross_validated_auc(
     labels = np.r_[np.zeros(n), np.ones(n)]
     fold_aucs: list[float] = []
     for train_idx, test_idx in GroupKFold(n_splits=n_splits).split(xc, groups=groups):
+        if kind == "gbt_features":
+            reference = float(np.median(xc[train_idx, _NORM_COLUMN]))
+            for feats in (xc, xs):
+                feats[:, _NORM_DEVIATION_COLUMN] = np.abs(feats[:, _NORM_COLUMN] - reference)
         model = _classifier(kind, 2 * train_idx.size, xc.shape[1], seed)
         model.fit(np.vstack([xc[train_idx], xs[train_idx]]), np.r_[np.zeros(train_idx.size), np.ones(train_idx.size)])
         held = np.vstack([xc[test_idx], xs[test_idx]])
@@ -135,21 +165,48 @@ def cross_validated_auc(
     }
 
 
-def lattice_residue_statistic(batch: np.ndarray, step: float, pairs: int = 2000, seed: int = 0) -> float:
+def lattice_residue_statistic(
+    batch: np.ndarray,
+    spacing: float,
+    pairs: int = 2000,
+    seed: int = 0,
+    relative_to_norm: bool = False,
+) -> float:
     """Batch-level test for a lattice shared across vectors.
 
     If every vector in ``batch`` was quantised to the same per-coordinate
-    lattice of spacing ``step`` (a QIM encoder that reuses one dither), then
-    for any two vectors the coordinate-wise difference is a multiple of
-    ``step``. Returns the mean distance of such differences to the nearest
-    multiple, as a fraction of ``step``: about 0.25 for unrelated values, near
-    0 for a shared lattice.
+    lattice (a QIM encoder that reuses one dither), then for any two vectors
+    the coordinate-wise difference is a multiple of the lattice spacing.
+    Returns the mean distance of such differences to the nearest multiple of
+    ``spacing``, as a fraction of ``spacing``: about 0.25 for unrelated
+    values, near 0 for a shared lattice.
+
+    ``spacing`` is the spacing of the lattice the *stored values* lie on.
+    A QIM encoder with ``M`` symbols uses ``M`` lattices of spacing ``step``
+    offset by ``step / M``, and a stored coordinate is on whichever of them
+    its symbol selects, so two records differ by multiples of ``step / M``,
+    not of ``step``. Pass the sub-lattice spacing ``step / M``
+    (``QIMChannel.symbol_spacing``). With the full ``step`` the statistic
+    reads 0.25 for a shared dither as well, for every ``M > 1``.
+
+    ``QIMChannel`` defines its step relative to each vector's norm, so its
+    lattice is shared only after dividing each vector by its norm. Set
+    ``relative_to_norm`` for that: every row is divided by its norm first and
+    ``spacing`` is then in units of the norm
+    (``channel.symbol_spacing(1.0, dim)``). Without it, norms that differ by
+    a few parts in ten thousand already blur the lattice.
+
+    A per-record dither leaves nothing for this test to find; it reads 0.25.
     """
     batch = np.asarray(batch, dtype=np.float64)
+    if spacing <= 0.0:
+        raise ValueError("spacing must be positive")
+    if relative_to_norm:
+        batch = batch / np.linalg.norm(batch, axis=1, keepdims=True)
     rng = np.random.default_rng(seed)
     i = rng.integers(0, batch.shape[0], size=pairs)
     j = rng.integers(0, batch.shape[0], size=pairs)
     keep = i != j
     diff = batch[i[keep]] - batch[j[keep]]
-    residue = np.mod(diff, step)
-    return float(np.mean(np.minimum(residue, step - residue)) / step)
+    residue = np.mod(diff, spacing)
+    return float(np.mean(np.minimum(residue, spacing - residue)) / spacing)

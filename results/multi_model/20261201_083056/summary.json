@@ -1,0 +1,214 @@
+{
+  "timestamp": "20261201_083056",
+  "models": [
+    {
+      "model": "nomic-embed-text:latest",
+      "n": 68,
+      "dim": 768,
+      "embed_seconds": 200.3519877689996
+    },
+    {
+      "model": "embeddinggemma:300m",
+      "n": 68,
+      "dim": 768,
+      "embed_seconds": 564.0777784450001
+    },
+    {
+      "model": "snowflake-arctic-embed:335m",
+      "n": 68,
+      "dim": 1024,
+      "embed_seconds": 732.2865575279993
+    },
+    {
+      "model": "mxbai-embed-large:335m",
+      "n": 68,
+      "dim": 1024,
+      "embed_seconds": 297.5775854379999
+    }
+  ],
+  "techniques": [
+    "noise",
+    "rotation",
+    "scaling",
+    "offset"
+  ],
+  "n_chunks": 68,
+  "rows": [
+    {
+      "model": "nomic-embed-text:latest",
+      "dim": 768,
+      "technique": "noise",
+      "cosine_sim_mean": 0.9998919133100924,
+      "pairwise_corr": 0.9999830955627055,
+      "iforest_auc": 0.5012975778546713,
+      "iforest_tpr_at_5fpr": 0.058823529411764705,
+      "ocsvm_auc": 0.5051903114186851,
+      "ocsvm_tpr_at_5fpr": 0.058823529411764705
+    },
+    {
+      "model": "nomic-embed-text:latest",
+      "dim": 768,
+      "technique": "rotation",
+      "cosine_sim_mean": 0.9999705810487667,
+      "pairwise_corr": 0.9999999999999998,
+      "iforest_auc": 0.49783737024221447,
+      "iforest_tpr_at_5fpr": 0.029411764705882353,
+      "ocsvm_auc": 0.4956747404844291,
+      "ocsvm_tpr_at_5fpr": 0.058823529411764705
+    },
+    {
+      "model": "nomic-embed-text:latest",
+      "dim": 768,
+      "technique": "scaling",
+      "cosine_sim_mean": 1.0,
+      "pairwise_corr": 1.0,
+      "iforest_auc": 0.44723183391003457,
+      "iforest_tpr_at_5fpr": 0.029411764705882353,
+      "ocsvm_auc": 0.42214532871972316,
+      "ocsvm_tpr_at_5fpr": 0.029411764705882353
+    },
+    {
+      "model": "nomic-embed-text:latest",
+      "dim": 768,
+      "technique": "offset",
+      "cosine_sim_mean": 0.9991015461924787,
+      "pairwise_corr": 0.9998814331882251,
+      "iforest_auc": 0.5302768166089965,
+      "iforest_tpr_at_5fpr": 0.058823529411764705,
+      "ocsvm_auc": 0.5155709342560554,
+      "ocsvm_tpr_at_5fpr": 0.058823529411764705
+    },
+    {
+      "model": "embeddinggemma:300m",
+      "dim": 768,
+      "technique": "noise",
+      "cosine_sim_mean": 0.9637948925147221,
+      "pairwise_corr": 0.9957293358829861,
+      "iforest_auc": 0.6211072664359861,
+      "iforest_tpr_at_5fpr": 0.14705882352941177,
+      "ocsvm_auc": 0.8866782006920415,
+      "ocsvm_tpr_at_5fpr": 0.11764705882352941
+    },
+    {
+      "model": "embeddinggemma:300m",
+      "dim": 768,
+      "technique": "rotation",
+      "cosine_sim_mean": 0.9999674905205,
+      "pairwise_corr": 0.9999999999999998,
+      "iforest_auc": 0.5021626297577855,
+      "iforest_tpr_at_5fpr": 0.029411764705882353,
+      "ocsvm_auc": 0.5008650519031141,
+      "ocsvm_tpr_at_5fpr": 0.058823529411764705
+    },
+    {
+      "model": "embeddinggemma:300m",
+      "dim": 768,
+      "technique": "scaling",
+      "cosine_sim_mean": 1.0,
+      "pairwise_corr": 1.0,
+      "iforest_auc": 0.4429065743944637,
+      "iforest_tpr_at_5fpr": 0.029411764705882353,
+      "ocsvm_auc": 0.3719723183391003,
+      "ocsvm_tpr_at_5fpr": 0.029411764705882353
+    },
+    {
+      "model": "embeddinggemma:300m",
+      "dim": 768,
+      "technique": "offset",
+      "cosine_sim_mean": 0.7813275613625594,
+      "pairwise_corr": 0.9227461886166454,
+      "iforest_auc": 0.9974048442906575,
+      "iforest_tpr_at_5fpr": 0.9705882352941176,
+      "ocsvm_auc": 1.0,
+      "ocsvm_tpr_at_5fpr": 1.0
+    },
+    {
+      "model": "snowflake-arctic-embed:335m",
+      "dim": 1024,
+      "technique": "noise",
+      "cosine_sim_mean": 0.9522753746076271,
+      "pairwise_corr": 0.9939751401629537,
+      "iforest_auc": 0.7249134948096886,
+      "iforest_tpr_at_5fpr": 0.14705882352941177,
+      "ocsvm_auc": 0.8200692041522492,
+      "ocsvm_tpr_at_5fpr": 0.17647058823529413
+    },
+    {
+      "model": "snowflake-arctic-embed:335m",
+      "dim": 1024,
+      "technique": "rotation",
+      "cosine_sim_mean": 0.9999755899909378,
+      "pairwise_corr": 1.0,
+      "iforest_auc": 0.5008650519031141,
+      "iforest_tpr_at_5fpr": 0.029411764705882353,
+      "ocsvm_auc": 0.5077854671280276,
+      "ocsvm_tpr_at_5fpr": 0.029411764705882353
+    },
+    {
+      "model": "snowflake-arctic-embed:335m",
+      "dim": 1024,
+      "technique": "scaling",
+      "cosine_sim_mean": 1.0,
+      "pairwise_corr": 1.0,
+      "iforest_auc": 0.4658304498269896,
+      "iforest_tpr_at_5fpr": 0.058823529411764705,
+      "ocsvm_auc": 0.4100346020761245,
+      "ocsvm_tpr_at_5fpr": 0.058823529411764705
+    },
+    {
+      "model": "snowflake-arctic-embed:335m",
+      "dim": 1024,
+      "technique": "offset",
+      "cosine_sim_mean": 0.7341487924623421,
+      "pairwise_corr": 0.8452257067501244,
+      "iforest_auc": 1.0,
+      "iforest_tpr_at_5fpr": 1.0,
+      "ocsvm_auc": 1.0,
+      "ocsvm_tpr_at_5fpr": 1.0
+    },
+    {
+      "model": "mxbai-embed-large:335m",
+      "dim": 1024,
+      "technique": "noise",
+      "cosine_sim_mean": 0.9525436795948681,
+      "pairwise_corr": 0.9918554770577479,
+      "iforest_auc": 0.7629757785467128,
+      "iforest_tpr_at_5fpr": 0.08823529411764706,
+      "ocsvm_auc": 0.9221453287197232,
+      "ocsvm_tpr_at_5fpr": 0.4411764705882353
+    },
+    {
+      "model": "mxbai-embed-large:335m",
+      "dim": 1024,
+      "technique": "rotation",
+      "cosine_sim_mean": 0.9999865273284341,
+      "pairwise_corr": 1.0,
+      "iforest_auc": 0.49956747404844287,
+      "iforest_tpr_at_5fpr": 0.029411764705882353,
+      "ocsvm_auc": 0.504325259515571,
+      "ocsvm_tpr_at_5fpr": 0.058823529411764705
+    },
+    {
+      "model": "mxbai-embed-large:335m",
+      "dim": 1024,
+      "technique": "scaling",
+      "cosine_sim_mean": 1.0,
+      "pairwise_corr": 1.0,
+      "iforest_auc": 0.4467993079584775,
+      "iforest_tpr_at_5fpr": 0.029411764705882353,
+      "ocsvm_auc": 0.35467128027681655,
+      "ocsvm_tpr_at_5fpr": 0.058823529411764705
+    },
+    {
+      "model": "mxbai-embed-large:335m",
+      "dim": 1024,
+      "technique": "offset",
+      "cosine_sim_mean": 0.7330522423368114,
+      "pairwise_corr": 0.8446836129566944,
+      "iforest_auc": 1.0,
+      "iforest_tpr_at_5fpr": 1.0,
+      "ocsvm_auc": 1.0,
+      "ocsvm_tpr_at_5fpr": 1.0
+    }
+  ]
+}
