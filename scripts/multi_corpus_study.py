@@ -244,6 +244,7 @@ def study_one_corpus(
     model: str,
     embed_cache: Path,
     seed: int,
+    skip_pairwise_corr: bool = False,
 ) -> tuple[list[Row], dict]:
     t0 = time.perf_counter()
     embeddings = embed_chunks(model, chunks, embed_cache)
@@ -263,7 +264,9 @@ def study_one_corpus(
     for tech in TECHNIQUES:
         obf_full = run_technique(tech, embeddings, obfuscator)
         cos = cosine_pair(embeddings, obf_full)
-        pcorr = pairwise_corr(embeddings, obf_full)
+        # pairwise_corr builds several dense n x n matrices (about 14 GB for the
+        # 16,763-chunk NFCorpus); it does not enter the detection numbers.
+        pcorr = float("nan") if skip_pairwise_corr else pairwise_corr(embeddings, obf_full)
         if_e, oc_e = detection_aucs(clean_train, clean_test, obf_full[test_idx])
         rows.append(Row(
             corpus=corpus_name,
@@ -380,6 +383,10 @@ def main() -> int:
         help="Directory for cached raw corpora and embeddings.",
     )
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--skip-pairwise-corr", action="store_true", dest="skip_pairwise_corr",
+        help="Do not compute the pairwise-similarity correlation (needs about 14 GB RAM at NFCorpus size).",
+    )
     args = parser.parse_args()
 
     timestamp = time.strftime("%Y%m%d_%H%M%S")
@@ -412,7 +419,9 @@ def main() -> int:
             log.info("%s: %d chunks ready", corpus_name, len(chunks))
 
             embed_cache = args.cache_dir / f"emb_{corpus_name}_{model_safe}.npy"
-            rows, meta = study_one_corpus(corpus_name, chunks, args.model, embed_cache, args.seed)
+            rows, meta = study_one_corpus(
+                corpus_name, chunks, args.model, embed_cache, args.seed, args.skip_pairwise_corr
+            )
         except Exception as e:
             log.error("corpus %s failed: %s", corpus_name, e, exc_info=True)
             continue
