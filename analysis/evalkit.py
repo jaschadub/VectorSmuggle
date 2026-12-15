@@ -1,67 +1,92 @@
 # Copyright 2025-2026 Jascha Wanger / Tarnover, LLC
 # SPDX-License-Identifier: Apache-2.0
-"""Shared protocol for the detector evaluation.
+"""Shared protocol for the detector evaluation (version 2).
 
-Every experiment in the revised study answers the same question: *given
-detectors fitted on clean vectors, how well do they separate clean test
-vectors from modified versions of the same vectors?* This module fixes how
-that question is asked so that numbers are comparable across experiments:
+Every experiment asks the same question: *given detectors fitted on clean
+vectors, how well do they separate clean test vectors from modified
+versions of the same vectors?* This module fixes how the question is asked.
+The constants (fractions, seeds, grids, levels) are in
+``analysis/eval_config.py``.
 
-* Splits are made by **source document**, never by chunk, into three parts:
-  ``train`` (detectors are fitted here), ``cal`` (clean vectors used only to
-  centre scores and to set thresholds) and ``test``.
-* Scores are reported **two-sided**: a detector's raw score is turned into
-  ``|score - median(cal scores)|`` so that a batch that looks *more* typical
-  than clean data counts as detected too. The raw one-sided AUC is kept for
-  comparison with the original paper.
-* A threshold for a target false-positive rate is taken from the ``cal``
-  scores and the false-positive rate actually realised on the clean test
-  vectors is reported next to the true-positive rate.
-* Everything is repeated over several random splits; tables report the mean
-  over splits and the spread across them. Within one split, a bootstrap that
-  resamples whole documents gives an interval that respects the pairing of
-  clean and modified versions.
-* Detection is also reported for a **batch** of vectors, because an auditor
-  of a store sees all of them: the per-vector deflection ``d'`` of a score and
-  the power of a test on the mean score of ``N`` vectors (``pooled_power``).
-  A per-vector AUC that is indistinguishable from 0.5 on a few dozen test
-  vectors is compatible with a deflection that a few hundred pooled vectors
-  resolve.
+* **Splits** are made by source document into ``fit`` (detectors are fitted
+  here), ``cal`` (clean vectors used only for the probability-integral
+  transform and for thresholds) and ``test``. Scores of the fitting vectors
+  are never used for anything. A chunk-level split exists only to reproduce
+  the "same documents on both sides" setting of the original paper.
+* **Two statistics** per detector and condition. ``A_plus`` is the
+  probability that a modified vector scores above a clean one, in the
+  direction the detector declares (higher = more anomalous). ``A_fold`` is
+  the same probability for ``u = |F_cal(s) - 1/2|``, where ``F_cal`` is the
+  empirical distribution of the calibration scores: it sees modifications
+  that move scores in both directions or towards the typical value.
+* **Intervals** come from resampling whole documents of the test fold
+  (clean and modified versions of a record travel together; the calibration
+  documents are redrawn in the same replicate) in every split, and pooling
+  the replicates of all splits. The point estimate is the mean over splits.
+* **Decisions** are made on bounds, not on point estimates: ``detected`` at
+  a level and ``at chance`` within a margin (``decide``).
+* **Fixed false-positive rates** use a conformal threshold from the
+  calibration fold and are reported only where the fold is large enough.
+* **A store is audited as a whole.** ``PooledBatches`` gives the rate at
+  which a batch of ``N`` vectors is told apart from the calibration scores
+  by a rank test and by a Kolmogorov-Smirnov test, for modified batches and,
+  as the false-alarm rate that has to stand next to it, for clean ones.
 """
 
 from __future__ import annotations
 
 import math
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass, field
-from typing import NamedTuple
+from dataclasses import dataclass, field
 
 import numpy as np
-from scipy import stats
+from scipy import sparse, special, stats
+from scipy.sparse import csgraph
 from sklearn.ensemble import IsolationForest
-from sklearn.metrics import roc_auc_score
 from sklearn.svm import OneClassSVM
 
+from analysis import eval_config as cfg
 from analysis.detectors.geometry import KNNDistanceDetector, MahalanobisPCADetector, MinorDirectionDetector
 from analysis.detectors.invariants import (
     DiagonalMahalanobisDetector,
     LowVarianceCoordinateDetector,
     NormInvariantDetector,
     PrecisionGridDetector,
+    RepeatedValueDetector,
 )
 
 # --- basic statistics --------------------------------------------------------
 
 
-def auc(clean_scores: np.ndarray, modified_scores: np.ndarray) -> float:
+def auc_plus(clean_scores: np.ndarray, modified_scores: np.ndarray) -> float:
     """Probability that a modified vector scores above a clean one (ties count half)."""
-    y = np.r_[np.zeros(len(clean_scores)), np.ones(len(modified_scores))]
-    return float(roc_auc_score(y, np.r_[clean_scores, modified_scores]))
+    clean = np.asarray(clean_scores, dtype=np.float64).reshape(-1)
+    mod = np.asarray(modified_scores, dtype=np.float64).reshape(-1)
+    if clean.size == 0 or mod.size == 0:
+        raise ValueError("need at least one clean and one modified score")
+    ranks = stats.rankdata(np.r_[clean, mod])
+    u = ranks[clean.size :].sum() - mod.size * (mod.size + 1) / 2.0
+    return float(u / (clean.size * mod.size))
 
 
-def centre(scores: np.ndarray, calibration_scores: np.ndarray) -> np.ndarray:
-    """Two-sided score: distance from the median of clean calibration scores."""
-    return np.abs(np.asarray(scores) - float(np.median(calibration_scores)))
+def pit_fold(scores: np.ndarray, calibration_scores: np.ndarray) -> np.ndarray:
+    """``u = |F_cal(s) - 1/2|``: how far a score is from the middle of the clean calibration scores.
+
+    ``F_cal`` is the mid-rank empirical distribution function of the
+    calibration scores, so the shape of the score distribution does not
+    matter. A score outside the calibration range gets 1/2 plus its distance
+    beyond the range (in units of the range), so that such scores are
+    ordered among themselves instead of all tying at 1/2.
+    """
+    cal = np.sort(np.asarray(calibration_scores, dtype=np.float64).reshape(-1))
+    if cal.size == 0:
+        raise ValueError("need at least one calibration score")
+    return _pit_rows(np.asarray(scores, dtype=np.float64).reshape(-1), cal, np.ones((1, cal.size)))[0]
+
+
+def auc_fold(clean_scores: np.ndarray, modified_scores: np.ndarray, calibration_scores: np.ndarray) -> float:
+    """``auc_plus`` of the folded scores ``pit_fold``."""
+    return auc_plus(pit_fold(clean_scores, calibration_scores), pit_fold(modified_scores, calibration_scores))
 
 
 def clopper_pearson(k: int, n: int, level: float = 0.95) -> tuple[float, float]:
@@ -74,290 +99,206 @@ def clopper_pearson(k: int, n: int, level: float = 0.95) -> tuple[float, float]:
     return (lo, hi)
 
 
-def grouped_bootstrap_auc(
-    clean_scores: np.ndarray,
-    modified_scores: np.ndarray,
-    groups: np.ndarray,
-    n_boot: int = 1000,
-    seed: int = 0,
-    level: float = 0.95,
-) -> tuple[float, float]:
-    """Percentile interval for the AUC, resampling whole groups (documents).
+def zero_event_bound(n: int, level: float = 0.95) -> float:
+    """One-sided upper bound on a rate when no event was seen in ``n`` independent trials."""
+    if n <= 0:
+        return 1.0
+    return float(1.0 - (1.0 - level) ** (1.0 / n))
 
-    ``clean_scores[i]`` and ``modified_scores[i]`` belong to the same record
-    and ``groups[i]`` is its document; resampling a document brings both
-    versions of all its records, which respects both the pairing and the
-    within-document dependence.
+
+# --- weighted rank statistics ------------------------------------------------
+
+
+def weighted_auc(values: np.ndarray, weights: np.ndarray, n_clean: int) -> np.ndarray:
+    """Weighted ``A_plus`` for many weightings at once.
+
+    ``values`` holds the clean scores first (``n_clean`` of them), then the
+    modified ones; it is one vector shared by all rows, or one row per
+    weighting. ``weights`` has one row per weighting (a bootstrap replicate:
+    how often each record was drawn). Returns, per row,
+
+        sum_{i clean, j modified} w_i w_j (1[v_j > v_i] + 1/2 1[v_j = v_i]) / (W_clean W_modified)
+
+    and NaN for a row in which one side has no weight. Ties are handled
+    exactly; the cost is one sort.
     """
-    rng = np.random.default_rng(seed)
-    uniq, inv = np.unique(groups, return_inverse=True)
-    members = [np.flatnonzero(inv == g) for g in range(uniq.size)]
-    vals = np.empty(n_boot)
-    for b in range(n_boot):
-        pick = rng.integers(0, uniq.size, size=uniq.size)
-        idx = np.concatenate([members[g] for g in pick])
-        vals[b] = auc(clean_scores[idx], modified_scores[idx])
-    a = (1.0 - level) / 2.0
-    return (float(np.quantile(vals, a)), float(np.quantile(vals, 1.0 - a)))
+    weights = np.atleast_2d(np.asarray(weights, dtype=np.float64))
+    values = np.asarray(values, dtype=np.float64)
+    n = weights.shape[1]
+    if values.shape[-1] != n:
+        raise ValueError(f"{values.shape[-1]} values for {n} weights")
+    if values.ndim == 1:
+        order = np.argsort(values, kind="stable")
+        v = values[order]
+        w = weights[:, order]
+        is_mod = order >= n_clean
+        is_start = np.r_[True, v[1:] != v[:-1]]
+        is_end = np.r_[is_start[1:], True]
+    else:
+        order = np.argsort(values, axis=1, kind="stable")
+        v = np.take_along_axis(values, order, axis=1)
+        w = np.take_along_axis(weights, order, axis=1)
+        is_mod = order >= n_clean
+        is_start = np.ones(v.shape, dtype=bool)
+        is_start[:, 1:] = v[:, 1:] != v[:, :-1]
+        is_end = np.ones(v.shape, dtype=bool)
+        is_end[:, :-1] = is_start[:, 1:]
+    w_clean = np.where(is_mod, 0.0, w)
+    w_mod = w - w_clean
+    through = np.cumsum(w_clean, axis=1)  # clean weight up to and including each position
+    before = through - w_clean
+    # clean weight strictly below the tie group of a position: `before` at the start of its group
+    below = np.maximum.accumulate(np.where(is_start, before, 0.0), axis=1)
+    # clean weight up to the end of the group: `through` at the group's last position
+    upto = np.minimum.accumulate(np.where(is_end, through, np.inf)[:, ::-1], axis=1)[:, ::-1]
+    numerator = np.sum(w_mod * (0.5 * (below + upto)), axis=1)
+    denominator = w_clean.sum(axis=1) * w_mod.sum(axis=1)
+    return np.divide(numerator, denominator, out=np.full(numerator.shape, np.nan), where=denominator > 0)
 
 
-def tpr_at_fpr(
-    calibration_scores: np.ndarray,
-    clean_test_scores: np.ndarray,
-    modified_scores: np.ndarray,
-    target_fpr: float,
-) -> dict[str, float | bool]:
-    """Detection rate at a threshold set on calibration data.
+def _pit_rows(values: np.ndarray, cal_sorted: np.ndarray, cal_weights: np.ndarray) -> np.ndarray:
+    """``pit_fold`` of ``values`` under each row of weights on the sorted calibration scores, shape ``(rows, n)``."""
+    lo = np.searchsorted(cal_sorted, values, side="left")
+    hi = np.searchsorted(cal_sorted, values, side="right")
+    cum = np.concatenate([np.zeros((cal_weights.shape[0], 1)), np.cumsum(cal_weights, axis=1)], axis=1)
+    f = 0.5 * (cum[:, lo] + cum[:, hi]) / cum[:, -1:]
+    positive = cal_weights > 0
+    first = positive.argmax(axis=1)
+    last = cal_sorted.size - 1 - positive[:, ::-1].argmax(axis=1)
+    span = float(cal_sorted[-1] - cal_sorted[0])
+    scale = span if span > 0.0 else 1.0
+    beyond = np.maximum(values[None, :] - cal_sorted[last][:, None], cal_sorted[first][:, None] - values[None, :])
+    return np.abs(f - 0.5) + np.maximum(beyond, 0.0) / scale
 
-    The threshold is the ``1 - target_fpr`` quantile of the clean calibration
-    scores. ``supported`` is False when the calibration set has fewer than
-    ``10 / target_fpr`` vectors, in which case the quantile is not
-    meaningfully estimated and the row should not be quoted as an operating
-    point.
+
+def conformal_thresholds(cal_sorted: np.ndarray, cal_weights: np.ndarray, alpha: float, upper: bool = True) -> np.ndarray:
+    """Per row of weights: the ``k``-th most extreme calibration score, ``k = floor(alpha (n + 1))``.
+
+    ``n`` is the row's total weight (the size of the resampled calibration
+    set). A new clean score exchangeable with the calibration scores lies
+    beyond the returned value with probability at most ``alpha``. With
+    ``k < 1`` nothing can be rejected at that level and the threshold is
+    infinite (minus infinity for the lower tail).
     """
-    cal = np.sort(np.asarray(calibration_scores))
-    threshold = float(np.quantile(cal, 1.0 - target_fpr, method="higher"))
-    fp = int(np.sum(clean_test_scores > threshold))
-    tp = int(np.sum(modified_scores > threshold))
-    lo, hi = clopper_pearson(tp, len(modified_scores))
-    return {
-        "target_fpr": target_fpr,
-        "threshold": threshold,
-        "supported": bool(len(cal) * target_fpr >= 10),
-        "realised_fpr": fp / max(len(clean_test_scores), 1),
-        "tpr": tp / max(len(modified_scores), 1),
-        "tpr_lo": lo,
-        "tpr_hi": hi,
-    }
+    cal_weights = np.atleast_2d(cal_weights)
+    k = np.floor(alpha * (cal_weights.sum(axis=1) + 1.0))
+    ordered = cal_sorted[::-1] if upper else cal_sorted
+    cum = np.cumsum(cal_weights[:, ::-1] if upper else cal_weights, axis=1)
+    index = (cum >= k[:, None]).argmax(axis=1)
+    return np.where(k >= 1.0, ordered[index], np.inf if upper else -np.inf)
 
 
-# --- batch-level (pooled) statistics -----------------------------------------
+def unit_weights(unit_index: np.ndarray, n_units: int, n_bootstrap: int, rng: np.random.Generator) -> np.ndarray:
+    """Bootstrap multiplicities of records when whole units (documents) are resampled, shape ``(n_bootstrap, n_records)``."""
+    counts = rng.multinomial(n_units, np.full(n_units, 1.0 / n_units), size=n_bootstrap)
+    return counts[:, unit_index].astype(np.float64)
 
-POOLED_SIZES = (10, 30, 100, 300, 1000, 3000)
+
+def paired_rank_contributions(clean: np.ndarray, modified: np.ndarray, unit_index: np.ndarray, n_units: int) -> np.ndarray:
+    """Each unit's contribution to ``A_plus - 1/2`` of paired scores.
+
+    With ``r`` the mid-ranks in the pooled sample of both versions,
+    ``A_plus - 1/2 = sum_i (r(modified_i) - r(clean_i)) / (2 n^2)``. Swapping
+    the two versions of a record flips the sign of its term and leaves the
+    pooled ranks alone, so a sign-flip permutation test needs only these
+    per-unit sums (``permutation_p_value``).
+    """
+    n = clean.size
+    ranks = stats.rankdata(np.r_[clean, modified])
+    return np.bincount(unit_index, weights=ranks[n:] - ranks[:n], minlength=n_units) / (2.0 * n * n)
 
 
-class BatchResampler:
-    """Random batches, drawn once, of several sizes from ``n`` records.
+def permutation_p_value(contributions: np.ndarray, flips: np.ndarray) -> float:
+    """Two-sided sign-flip p-value for ``sum(contributions)``; ``flips`` is ``(n_permutations, n_units)`` of +-1."""
+    observed = abs(float(np.sum(contributions)))
+    permuted = np.abs(flips @ np.asarray(contributions, dtype=np.float64))
+    # the tolerance keeps the identity permutation from losing to its own rounding
+    return float((1 + np.sum(permuted >= observed * (1.0 - 1e-12))) / (flips.shape[0] + 1))
 
-    A batch of size ``N`` is ``N`` record positions drawn with replacement.
-    ``means`` returns the mean of a score vector over every batch. Keeping
-    the batches fixed lets many score vectors of the same records (several
-    detectors, clean and modified versions) be evaluated on the same
-    batches, at the cost of one gather or one matrix product each.
+
+# --- batch-level (pooled) detection ------------------------------------------
+
+
+class PooledBatches:
+    """Random batches of test records and the two-sample tests of a batch against calibration scores.
+
+    A batch of size ``N`` is drawn without replacement while ``N`` does not
+    exceed the number of test records and with replacement beyond that
+    (``resampled[N]`` is then true: the batch repeats records, which is an
+    extrapolation from the records at hand). The batches are drawn once and
+    reused for every detector and condition of a split.
+
+    ``rates`` tests each batch against the calibration scores with a
+    two-sided Mann-Whitney test (normal approximation with tie and
+    continuity corrections) and a Kolmogorov-Smirnov test (asymptotic
+    distribution; conservative for scores with ties) and returns the
+    fraction of batches rejected at ``alpha``. Called on modified scores it
+    is a detection rate. Called on the clean test scores it is the
+    false-alarm rate of the same audit, which is not ``alpha`` when
+    calibration and test documents differ, and has to be read next to it.
     """
 
-    def __init__(self, n: int, sizes: Sequence[int], n_draws: int = 2000, seed: int | Sequence[int] = 0) -> None:
-        if n < 1:
-            raise ValueError("need at least one record to resample")
-        if any(int(size) < 1 for size in sizes):
-            raise ValueError("batch sizes must be positive")
-        self.n = int(n)
-        self.sizes = tuple(int(size) for size in sizes)
-        self.n_draws = int(n_draws)
+    def __init__(self, n_records: int, sizes: Sequence[int] = cfg.POOLED_SIZES, n_batches: int = cfg.POOLED_BATCHES,
+                 alpha: float = cfg.POOLED_ALPHA, seed: int | Sequence[int] = 0) -> None:
+        if n_records < 1:
+            raise ValueError("need at least one record")
         rng = np.random.default_rng(seed)
-        self._plans: list[tuple[str, np.ndarray]] = []
-        for size in self.sizes:
-            if size <= self.n:
-                # small batch: the positions themselves
-                self._plans.append(("index", rng.integers(0, self.n, size=(self.n_draws, size), dtype=np.int32)))
+        self.n_records = int(n_records)
+        self.alpha = float(alpha)
+        self.n_batches = int(n_batches)
+        # per batch size: how often each record is in each batch, shape (n_batches, n_records)
+        self.membership: dict[int, np.ndarray] = {}
+        self.resampled: dict[int, bool] = {}
+        for size in (int(s) for s in sizes):
+            if size < 1:
+                raise ValueError("batch sizes must be positive")
+            if size <= self.n_records:
+                chosen = rng.permuted(np.tile(np.arange(self.n_records), (self.n_batches, 1)), axis=1)[:, :size]
+                member = np.zeros((self.n_batches, self.n_records))
+                np.put_along_axis(member, chosen, 1.0, axis=1)
             else:
-                # large batch: how often each record was drawn, as a weight
-                counts = rng.multinomial(size, np.full(self.n, 1.0 / self.n), size=self.n_draws)
-                self._plans.append(("weight", counts / float(size)))
+                member = rng.multinomial(size, np.full(self.n_records, 1.0 / self.n_records), size=self.n_batches).astype(np.float64)
+            self.membership[size] = member
+            self.resampled[size] = size > self.n_records
 
-    def means(self, scores: np.ndarray) -> np.ndarray:
-        """Batch means of ``scores``, shape ``(len(sizes), n_draws)``."""
-        scores = np.asarray(scores, dtype=np.float64).reshape(-1)
-        if scores.size != self.n:
-            raise ValueError(f"resampler was built for {self.n} records, got {scores.size} scores")
-        out = np.empty((len(self.sizes), self.n_draws))
-        for row, (how, plan) in enumerate(self._plans):
-            out[row] = scores[plan].mean(axis=1) if how == "index" else plan @ scores
+    def p_values(self, calibration_scores: np.ndarray, scores: np.ndarray) -> dict[int, dict[str, np.ndarray]]:
+        """Per batch size, the Mann-Whitney (``mw``) and Kolmogorov-Smirnov (``ks``) p-values of every batch."""
+        cal = np.sort(np.asarray(calibration_scores, dtype=np.float64).reshape(-1))
+        x = np.asarray(scores, dtype=np.float64).reshape(-1)
+        if x.size != self.n_records:
+            raise ValueError(f"batches were drawn for {self.n_records} records, got {x.size} scores")
+        m = cal.size
+        values, value_of_record = np.unique(x, return_inverse=True)  # the distinct scores of the records, increasing
+        below = np.searchsorted(cal, values, side="left").astype(np.float64)
+        upto = np.searchsorted(cal, values, side="right").astype(np.float64)
+        equal = upto - below  # calibration scores tied with each distinct value
+        cal_counts = np.unique(cal, return_counts=True)[1].astype(np.float64)
+        cal_ties = float(np.sum(cal_counts**3 - cal_counts))
+        indicator = sparse.csr_matrix((np.ones(x.size), (np.arange(x.size), value_of_record)), shape=(x.size, values.size))
+        out: dict[int, dict[str, np.ndarray]] = {}
+        for size, member in self.membership.items():
+            rows = member.shape[0]
+            # how often each distinct value occurs in each batch
+            counts = np.ascontiguousarray((indicator.T @ member.T).T)
+            total = size + m
+            u = counts @ (below + 0.5 * equal)
+            # sum of t^3 - t over the distinct values of batch and calibration scores together, t = their multiplicity
+            tie_term = cal_ties + 3.0 * (counts @ equal**2) + 3.0 * (counts**2 @ equal) + np.sum(counts**3 - counts, axis=1)
+            variance = size * m / 12.0 * ((total + 1.0) - tie_term / (total * (total - 1.0)))
+            excess = np.maximum(np.abs(u - size * m / 2.0) - 0.5, 0.0)
+            z = np.divide(excess, np.sqrt(np.maximum(variance, 0.0)), out=np.zeros(rows), where=variance > 0)
+            # The two distribution functions differ most at a batch value or just before one.
+            cum = np.cumsum(counts, axis=1)
+            at = np.abs(cum / size - upto / m).max(axis=1)
+            before = np.abs((cum - counts) / size - below / m).max(axis=1)
+            en = math.sqrt(size * m / total)
+            out[size] = {"mw": 2.0 * stats.norm.sf(z), "ks": special.kolmogorov((en + 0.12 + 0.11 / en) * np.maximum(at, before))}
         return out
 
-
-class Deflection(NamedTuple):
-    """Per-vector shift of a score: ``value`` is ``d'``, with its standard error and the z-score of the shift."""
-
-    value: float
-    se: float
-    shift_z: float
-
-
-def _signed_ratio(numerator: float, denominator: float) -> float:
-    """``numerator / denominator``, with 0 / 0 = 0 and x / 0 = plus or minus infinity."""
-    if denominator > 0.0:
-        return numerator / denominator
-    return 0.0 if numerator == 0.0 else math.copysign(math.inf, numerator)
-
-
-def deflection(clean_scores: np.ndarray, modified_scores: np.ndarray, paired: bool = False) -> Deflection:
-    """Per-vector deflection ``d' = (mean_modified - mean_clean) / sd_clean``, its standard error, and a z-score.
-
-    ``d'`` is the shift of the score caused by the modification, in units of
-    the clean spread. A test on the mean score of ``N`` vectors separates
-    the two hypotheses by about ``d' * sqrt(N)`` standard errors, which is
-    why a ``d'`` far too small to see per vector matters for a store.
-
-    Two different uncertainties are returned, because they answer different
-    questions:
-
-    * ``se``, the standard error of ``d'`` itself (delta method through the
-      influence function). It includes the estimation of ``sd_clean`` and
-      says how well the *size* of the deflection, hence a vector count
-      derived from it, is known. It is a large-sample formula and comes out
-      too small, by 10 to 20% in simulation, for heavy-tailed scores on a
-      few dozen vectors.
-    * ``shift_z``, the mean shift divided by its own standard error (a
-      t-statistic). It says whether there is a shift *at all*; a score that
-      is constant on clean vectors except for a few outliers has a poorly
-      determined ``sd_clean`` and therefore ``d'``, while the shift is
-      beyond doubt.
-
-    With ``paired=True`` (``clean_scores[i]`` and ``modified_scores[i]`` are
-    the same record) both use the per-record differences.
-
-    Degenerate cases: if the clean scores are constant, ``d'`` is 0 when the
-    modified mean equals that constant and plus or minus infinity otherwise,
-    and ``se`` is 0; ``shift_z`` is infinite when the shift is non-zero and
-    has no spread.
-    """
-    clean = np.asarray(clean_scores, dtype=np.float64).reshape(-1)
-    mod = np.asarray(modified_scores, dtype=np.float64).reshape(-1)
-    if clean.size < 2 or mod.size < 1:
-        raise ValueError("need at least two clean scores and one modified score")
-    if paired and clean.size != mod.size:
-        raise ValueError("paired scores must have the same length")
-    shift = float(mod.mean() - clean.mean())
-    if paired:
-        shift_se = float((mod - clean).std(ddof=1)) / math.sqrt(clean.size)
-    else:
-        shift_se = math.sqrt(float(clean.var(ddof=1)) / clean.size + (float(mod.var(ddof=1)) / mod.size if mod.size > 1 else 0.0))
-    shift_z = _signed_ratio(shift, shift_se)
-    sd = float(clean.std(ddof=1))
-    if sd == 0.0:
-        return Deflection(_signed_ratio(shift, 0.0), 0.0, shift_z)
-    d = shift / sd
-    centred = clean - clean.mean()
-    # influence of one record on d': through the two means and through sd_clean
-    clean_part = -centred / sd - 0.5 * d * (centred**2 / sd**2 - 1.0)
-    mod_part = (mod - mod.mean()) / sd
-    if paired:
-        se = float((clean_part + mod_part).std(ddof=1)) / math.sqrt(clean.size)
-    else:
-        var_mod = float(mod_part.var(ddof=1)) / mod.size if mod.size > 1 else 0.0
-        se = math.sqrt(float(clean_part.var(ddof=1)) / clean.size + var_mod)
-    return Deflection(d, se, shift_z)
-
-
-def n_for_power(sizes: Sequence[int], power: Sequence[float], target: float = 0.9) -> float | None:
-    """Batch size at which a power curve first reaches ``target``.
-
-    Interpolates linearly in ``log N`` between the two listed sizes that
-    bracket the first crossing. Returns the smallest listed size if the
-    curve is already at ``target`` there (read it as "at most"), and ``None``
-    if the curve never reaches ``target`` within the listed sizes.
-    """
-    sizes = [float(size) for size in sizes]
-    power = [float(p) for p in power]
-    for pos, value in enumerate(power):
-        if value >= target:
-            if pos == 0:
-                return sizes[0]
-            before = power[pos - 1]
-            frac = (target - before) / (value - before)
-            return float(math.exp(math.log(sizes[pos - 1]) + frac * (math.log(sizes[pos]) - math.log(sizes[pos - 1]))))
-    return None
-
-
-@dataclass(frozen=True)
-class PooledPower:
-    """Result of ``pooled_power``: power of a mean-score test per batch size, and the deflection."""
-
-    sizes: tuple[int, ...]
-    power: tuple[float, ...]
-    deflection: float
-    deflection_se: float
-    shift_z: float
-    target_fpr: float
-    n_draws: int
-    n_clean: int
-    n_modified: int
-    paired: bool
-
-    def n_for_power(self, target: float = 0.9) -> float | None:
-        """Batch size at which the power reaches ``target`` (see the module-level ``n_for_power``)."""
-        return n_for_power(self.sizes, self.power, target)
-
-    def to_dict(self) -> dict:
-        out = asdict(self)
-        out["sizes"], out["power"] = list(self.sizes), list(self.power)
-        out["n_for_power_90"] = self.n_for_power(0.9)
-        return out
-
-
-def _pooled_thresholds(clean_batch_means: np.ndarray, target_fpr: float) -> np.ndarray:
-    return np.quantile(clean_batch_means, 1.0 - target_fpr, axis=1, method="higher")
-
-
-def pooled_power(
-    clean_scores: np.ndarray,
-    modified_scores: np.ndarray,
-    sizes: Sequence[int] = POOLED_SIZES,
-    target_fpr: float = 0.05,
-    n_draws: int = 2000,
-    seed: int = 0,
-    paired: bool = False,
-) -> PooledPower:
-    """Power of a batch-level test on the mean score, by resampling.
-
-    For each batch size ``N``: draw ``n_draws`` batches of ``N`` clean scores
-    and ``n_draws`` batches of ``N`` modified scores, with replacement, and
-    report the fraction of modified batches whose mean exceeds the
-    ``1 - target_fpr`` quantile of the clean batch means. Also returns the
-    per-vector deflection ``d'`` with its standard error and the z-score of
-    the shift (``deflection``).
-
-    Pass two-sided (centred) scores, as ``score_condition`` does. The test is
-    one-sided on their mean: a modification that moves scores *towards* the
-    calibration median has a negative ``d'`` and no power here.
-
-    With ``paired=True`` the two arrays are the two versions of the same
-    records and every modified batch uses the record positions of the
-    corresponding clean batch. This does not change what is estimated; it
-    removes resampling noise from the comparison, so that an unmodified
-    copy is flagged in at most ``target_fpr`` of the draws.
-
-    What the numbers assume, and they are optimistic for the defender on
-    all three counts: the auditor knows the clean distribution of the batch
-    mean exactly; records are independent (chunks of one document are not);
-    and the whole batch is modified. Sizes beyond the number of scores
-    supplied extrapolate from that sample by resampling it. The sampling
-    error of the supplied scores is not in the curve: when the shift is
-    within about two of its standard errors of zero (``shift_z``), the curve
-    extrapolates noise and must not be quoted, and otherwise the standard
-    error of ``d'`` says how far a vector count can be trusted.
-    """
-    clean = np.asarray(clean_scores, dtype=np.float64).reshape(-1)
-    mod = np.asarray(modified_scores, dtype=np.float64).reshape(-1)
-    d, se, shift_z = deflection(clean, mod, paired=paired)
-    sizes = tuple(int(size) for size in sizes)
-    clean_draws = BatchResampler(clean.size, sizes, n_draws, seed)
-    mod_draws = clean_draws if paired else BatchResampler(mod.size, sizes, n_draws, [seed, 1])
-    thresholds = _pooled_thresholds(clean_draws.means(clean), target_fpr)
-    power = np.mean(mod_draws.means(mod) > thresholds[:, None], axis=1)
-    return PooledPower(
-        sizes=sizes,
-        power=tuple(float(p) for p in power),
-        deflection=d,
-        deflection_se=se,
-        shift_z=shift_z,
-        target_fpr=float(target_fpr),
-        n_draws=int(n_draws),
-        n_clean=int(clean.size),
-        n_modified=int(mod.size),
-        paired=bool(paired),
-    )
+    def rates(self, calibration_scores: np.ndarray, scores: np.ndarray) -> dict[int, dict[str, float]]:
+        """Per batch size, the fraction of batches each test rejects at ``alpha``."""
+        return {size: {test: float(np.mean(p < self.alpha)) for test, p in tests.items()}
+                for size, tests in self.p_values(calibration_scores, scores).items()}
 
 
 # --- splits ------------------------------------------------------------------
@@ -365,13 +306,13 @@ def pooled_power(
 
 @dataclass(frozen=True)
 class Split:
-    train: np.ndarray
+    fit: np.ndarray
     cal: np.ndarray
     test: np.ndarray
 
 
-def grouped_split(groups: Sequence, seed: int, fractions: tuple[float, float, float] = (0.4, 0.2, 0.4)) -> Split:
-    """Split record indices into train / cal / test by whole groups.
+def grouped_split(groups: Sequence, seed: int, fractions: tuple[float, float, float] = cfg.SPLIT_FRACTIONS) -> Split:
+    """Split record indices into fit / cal / test by whole groups.
 
     Groups are shuffled and assigned greedily so that each part receives
     about its fraction of the *records* (documents differ in size).
@@ -379,7 +320,7 @@ def grouped_split(groups: Sequence, seed: int, fractions: tuple[float, float, fl
     groups = np.asarray(groups)
     uniq, inv, counts = np.unique(groups, return_inverse=True, return_counts=True)
     if uniq.size < 3:
-        raise ValueError("need at least three groups (documents) to make train / cal / test")
+        raise ValueError("need at least three groups (documents) to make fit / cal / test")
     order = np.random.default_rng(seed).permutation(uniq.size)
     targets = np.array(fractions, dtype=float) / sum(fractions) * groups.size
     filled = np.zeros(3)
@@ -395,6 +336,55 @@ def grouped_split(groups: Sequence, seed: int, fractions: tuple[float, float, fl
         filled[part] += counts[g]
     part_of_record = assign[inv]
     return Split(*(np.flatnonzero(part_of_record == p) for p in range(3)))
+
+
+def chunk_level_split(n: int, seed: int, fractions: tuple[float, float, float] = cfg.SPLIT_FRACTIONS) -> Split:
+    """Split record indices at random, ignoring documents ("same documents on both sides").
+
+    This is the setting of the original paper. Chunks of one document land
+    in the fitting and in the test part, so it estimates detection for new
+    chunks of documents the detector has seen, and must be labelled so.
+    """
+    if n < 3:
+        raise ValueError("need at least three records")
+    order = np.random.default_rng(seed).permutation(n)
+    share = np.array(fractions, dtype=float) / sum(fractions)
+    n_fit = min(max(1, round(share[0] * n)), n - 2)
+    n_cal = min(max(1, round(share[1] * n)), n - n_fit - 1)
+    return Split(np.sort(order[:n_fit]), np.sort(order[n_fit : n_fit + n_cal]), np.sort(order[n_fit + n_cal :]))
+
+
+def cluster_groups(embeddings: np.ndarray, threshold: float = cfg.CLUSTER_THRESHOLD, groups: Sequence | None = None,
+                   block: int = 2048) -> np.ndarray:
+    """Single-linkage clusters of records whose cosine similarity is at least ``threshold``.
+
+    For corpora whose documents are single chunks (duplicate-question data)
+    the near-duplicate cluster takes the place of the document as the unit
+    of splitting and resampling: two records joined by a chain of pairs at
+    or above the threshold never land on different sides of a split. With
+    ``groups`` (a document per record), records of one document are joined
+    as well, so a cluster never separates them. Returns a cluster label per
+    record. Similarities are computed block by block, so memory stays at
+    ``block * n`` values.
+    """
+    x = np.asarray(embeddings, dtype=np.float32)
+    norms = np.linalg.norm(x, axis=1, keepdims=True)
+    x = x / np.where(norms > 0, norms, 1.0)
+    n = x.shape[0]
+    rows, cols = [], []
+    for start in range(0, n, block):
+        r, c = np.nonzero(x[start : start + block] @ x.T >= threshold)
+        keep = c > r + start
+        rows.append(r[keep] + start)
+        cols.append(c[keep])
+    if groups is not None:
+        order = np.argsort(np.unique(np.asarray(groups), return_inverse=True)[1], kind="stable")
+        same = np.asarray(groups)[order][1:] == np.asarray(groups)[order][:-1]
+        rows.append(order[:-1][same])
+        cols.append(order[1:][same])
+    rows, cols = np.concatenate(rows), np.concatenate(cols)
+    graph = sparse.coo_matrix((np.ones(rows.size, dtype=np.int8), (rows, cols)), shape=(n, n))
+    return csgraph.connected_components(graph, directed=False)[1]
 
 
 # --- detectors ---------------------------------------------------------------
@@ -415,253 +405,445 @@ class _Scored:
         return self
 
     def score(self, x: np.ndarray) -> np.ndarray:
-        if hasattr(self.model, "decision_function") and isinstance(self.model, OneClassSVM):
+        if isinstance(self.model, OneClassSVM):
             return -self.model.decision_function(x)
         return -self.model.score_samples(x)
 
 
-def default_detectors(seed: int = 0, n_jobs: int = 1, svm_max_fit: int = 3000) -> dict[str, Callable[[], object]]:
-    """Factories for the standard detector set.
+class SingleDetector:
+    """One named detector as a scoring unit."""
 
-    ``iforest`` and ``ocsvm`` use the hyper-parameters of the original paper
-    (200 trees, contamination 0.05; RBF kernel, nu 0.05, gamma 'scale'). The
-    SVM is fitted on at most ``svm_max_fit`` training vectors.
+    def __init__(self, name: str, detector) -> None:
+        self.names = (name,)
+        self.detector = detector
 
-    ``minor`` needs more training vectors than dimensions. With fewer it
-    scores every vector zero (its ``underdetermined_`` flag is then set), so
-    its AUC reads 0.50 and a table must say why.
+    def fit(self, x: np.ndarray) -> SingleDetector:
+        self.detector.fit(x)
+        return self
+
+    def scores(self, x: np.ndarray) -> dict[str, np.ndarray]:
+        return {self.names[0]: np.asarray(self.detector.score(x), dtype=np.float64)}
+
+
+class KNNUnit:
+    """Distance to the k-th nearest fitting vector for several ``k`` from one pass (``knn<k>``)."""
+
+    def __init__(self, ks: Sequence[int] = cfg.KNN_K) -> None:
+        self.ks = tuple(int(k) for k in ks)
+        self.names = tuple(f"knn{k}" for k in self.ks)
+        self.detector = KNNDistanceDetector(k=max(self.ks))
+
+    def fit(self, x: np.ndarray) -> KNNUnit:
+        self.detector.fit(x)
+        return self
+
+    def scores(self, x: np.ndarray) -> dict[str, np.ndarray]:
+        distances = self.detector.kth_distances(x, self.ks)
+        return {name: distances[:, col] for col, name in enumerate(self.names)}
+
+
+class MinorUnit:
+    """Largest squared z-score over the ``q`` smallest-variance directions, for several ``q`` (``minor<q>``)."""
+
+    def __init__(self, qs: Sequence[int] = cfg.MINOR_Q) -> None:
+        self.qs = tuple(int(q) for q in qs)
+        self.names = tuple(f"minor{q}" for q in self.qs)
+        self.detector = MinorDirectionDetector(n_directions=max(self.qs))
+
+    def fit(self, x: np.ndarray) -> MinorUnit:
+        self.detector.fit(x)
+        if self.detector.underdetermined_:
+            raise ValueError("the minor-direction check needs more fitting vectors than dimensions")
+        return self
+
+    def scores(self, x: np.ndarray) -> dict[str, np.ndarray]:
+        z2 = self.detector.z_scores(x) ** 2  # columns in order of increasing variance
+        return {name: z2[:, :q].max(axis=1) for q, name in zip(self.qs, self.names, strict=True)}
+
+
+def detector_units(seed: int, n_fit: int, dim: int, n_jobs: int = 1) -> tuple[list, dict[str, str]]:
+    """The detector grid of ``eval_config`` as scoring units, and the detectors that do not apply.
+
+    Returns ``(units, not_applicable)``. ``not_applicable`` maps a detector
+    name to the reason it is not run on this data; such a detector is
+    absent from every result and must never be shown as 0.50.
+
+    ``iforest`` and ``ocsvm`` keep the hyper-parameters of the original
+    paper and are labelled legacy; the SVM is fitted on at most
+    ``SVM_MAX_FIT`` vectors.
     """
-    return {
-        "iforest": lambda: _Scored(IsolationForest(n_estimators=200, contamination=0.05, random_state=42, n_jobs=n_jobs)),
-        "ocsvm": lambda: _Scored(OneClassSVM(kernel="rbf", nu=0.05, gamma="scale"), max_fit=svm_max_fit, seed=seed),
-        "knn": lambda: KNNDistanceDetector(k=1),
-        "mahalanobis": lambda: MahalanobisPCADetector(n_components=64),
-        "diag": DiagonalMahalanobisDetector,
-        "lowvar": lambda: LowVarianceCoordinateDetector(n_coords=8),
-        "minor": lambda: MinorDirectionDetector(n_directions=8),
-        "norm": NormInvariantDetector,
-        "grid": PrecisionGridDetector,
-    }
+    units: list = [
+        SingleDetector("iforest", _Scored(IsolationForest(**cfg.IFOREST, n_jobs=n_jobs))),
+        SingleDetector("ocsvm", _Scored(OneClassSVM(**cfg.OCSVM), max_fit=cfg.SVM_MAX_FIT, seed=seed)),
+        KNNUnit(cfg.KNN_K),
+        SingleDetector("pca", MahalanobisPCADetector(n_components=max(1, min(cfg.PCA_COMPONENTS, n_fit // 3)))),
+        *(SingleDetector(f"lowvar{q}", LowVarianceCoordinateDetector(n_coords=q)) for q in cfg.LOWVAR_Q),
+        SingleDetector("diag", DiagonalMahalanobisDetector()),
+    ]
+    not_applicable: dict[str, str] = {}
+    if n_fit > cfg.MINOR_MIN_FIT_PER_DIM * dim:
+        units.append(MinorUnit(cfg.MINOR_Q))
+    else:
+        reason = (f"needs more than {cfg.MINOR_MIN_FIT_PER_DIM} fitting vectors per dimension "
+                  f"({n_fit} vectors, {dim} dimensions)")
+        not_applicable.update({f"minor{q}": reason for q in cfg.MINOR_Q})
+    units += [
+        SingleDetector("norm", NormInvariantDetector()),
+        SingleDetector("grid", PrecisionGridDetector()),
+        SingleDetector("repeats", RepeatedValueDetector()),
+    ]
+    return units, not_applicable
 
 
 # --- the protocol ------------------------------------------------------------
 
 
 @dataclass
-class ConditionResult:
-    """Scores of one detector on one condition in one split."""
-
-    condition: str
-    detector: str
-    split_seed: int
-    n_train: int
-    n_cal: int
-    n_test: int
-    auc_one_sided: float
-    auc_two_sided: float
-    tpr: dict = field(default_factory=dict)
-    # batch-level statistics of the two-sided scores (see ``pooled_power``)
-    deflection: float = 0.0
-    deflection_se: float = 0.0
-    shift_z: float = 0.0
-    pooled: dict = field(default_factory=dict)
-
-
-@dataclass
 class FittedSplit:
-    """Detectors fitted on one split, with clean scores cached."""
+    """Detectors fitted on one split, clean scores, and the split's resampling plan."""
 
     seed: int
     split: Split
-    detectors: dict[str, object]
+    units: list
+    names: list[str]
+    not_applicable: dict[str, str]
     cal_scores: dict[str, np.ndarray]
     clean_test_scores: dict[str, np.ndarray]
-    # batches and clean thresholds for the pooled statistics, built on first use
-    pooled_cache: dict = field(default_factory=dict, repr=False)
+    # resampling unit (document) of each test / calibration record, numbered within the fold
+    test_unit: np.ndarray
+    cal_unit: np.ndarray
+    # corpus-wide unit number of each of the test fold's units
+    test_unit_ids: np.ndarray
+    test_weights: np.ndarray
+    cal_weights: np.ndarray
+    pooled: PooledBatches | None
+    cache: dict = field(default_factory=dict, repr=False)
+
+    @property
+    def n_test_units(self) -> int:
+        return int(self.test_unit_ids.size)
+
+    def score(self, x: np.ndarray) -> dict[str, np.ndarray]:
+        out: dict[str, np.ndarray] = {}
+        for unit in self.units:
+            out.update(unit.scores(x))
+        return out
 
 
 def fit_split(
     embeddings: np.ndarray,
     groups: Sequence,
     seed: int,
-    detector_factories: dict[str, Callable[[], object]] | None = None,
-    fractions: tuple[float, float, float] = (0.4, 0.2, 0.4),
+    make_units: Callable[[int, int, int], tuple[list, dict[str, str]]] | None = None,
+    fractions: tuple[float, float, float] = cfg.SPLIT_FRACTIONS,
+    max_fit: int | None = None,
+    max_cal: int | None = None,
     max_test: int | None = None,
-    max_train: int | None = None,
+    split_mode: str = "document",
+    n_bootstrap: int = 200,
+    pooled_sizes: Sequence[int] = cfg.POOLED_SIZES,
 ) -> FittedSplit:
-    """Make one grouped split and fit every detector on its training part.
+    """Make one split, fit every detector on its fitting part and draw the split's resampling plan.
 
-    ``max_train`` / ``max_test`` subsample those parts (after the grouped
-    split, so documents never straddle parts) to bound run time at scale.
+    ``split_mode`` is ``"document"`` (whole groups on one side; the group is
+    the resampling unit) or ``"chunk"`` (records split at random; the record
+    is the resampling unit). ``max_fit`` / ``max_cal`` / ``max_test``
+    subsample a part after the split, so documents never straddle parts.
+    ``make_units(seed, n_fit, dim)`` returns the scoring units and the
+    detectors that do not apply (default: ``detector_units``). An empty
+    ``pooled_sizes`` switches pooled detection off.
     """
-    split = grouped_split(groups, seed, fractions)
-    rng = np.random.default_rng(seed + 10_000)
-    train, cal, test = split.train, split.cal, split.test
-    if max_train is not None and train.size > max_train:
-        train = np.sort(rng.choice(train, max_train, replace=False))
-    if max_test is not None and test.size > max_test:
-        test = np.sort(rng.choice(test, max_test, replace=False))
-    if max_test is not None and cal.size > max_test:
-        cal = np.sort(rng.choice(cal, max_test, replace=False))
-    split = Split(train, cal, test)
-    factories = detector_factories or default_detectors(seed)
-    detectors = {name: make().fit(embeddings[train]) for name, make in factories.items()}
-    return FittedSplit(
+    groups = np.asarray(groups)
+    n = groups.size
+    if split_mode == "document":
+        split = grouped_split(groups, seed, fractions)
+        unit_of_record = np.unique(groups, return_inverse=True)[1]
+    elif split_mode == "chunk":
+        split = chunk_level_split(n, seed, fractions)
+        unit_of_record = np.arange(n)
+    else:
+        raise ValueError(f"unknown split mode {split_mode!r}")
+    rng = np.random.default_rng(seed + cfg.SEED_SUBSAMPLE)
+    parts = []
+    for part, limit in ((split.fit, max_fit), (split.cal, max_cal), (split.test, max_test)):
+        if limit is not None and part.size > limit:
+            part = np.sort(rng.choice(part, limit, replace=False))
+        parts.append(part)
+    split = Split(*parts)
+    units, not_applicable = (make_units or detector_units)(seed, int(split.fit.size), int(embeddings.shape[1]))
+    for unit in units:
+        unit.fit(embeddings[split.fit])
+    names = [name for unit in units for name in unit.names]
+    test_unit_ids, test_unit = np.unique(unit_of_record[split.test], return_inverse=True)
+    cal_unit_ids, cal_unit = np.unique(unit_of_record[split.cal], return_inverse=True)
+    boot = np.random.default_rng([seed, cfg.SEED_BOOTSTRAP])
+    fitted = FittedSplit(
         seed=seed,
         split=split,
-        detectors=detectors,
-        cal_scores={name: det.score(embeddings[cal]) for name, det in detectors.items()},
-        clean_test_scores={name: det.score(embeddings[test]) for name, det in detectors.items()},
+        units=units,
+        names=names,
+        not_applicable=not_applicable,
+        cal_scores={},
+        clean_test_scores={},
+        test_unit=test_unit,
+        cal_unit=cal_unit,
+        test_unit_ids=test_unit_ids,
+        test_weights=unit_weights(test_unit, test_unit_ids.size, n_bootstrap, boot),
+        cal_weights=unit_weights(cal_unit, cal_unit_ids.size, n_bootstrap, boot),
+        pooled=PooledBatches(split.test.size, pooled_sizes, seed=[seed, cfg.SEED_POOLED]) if len(pooled_sizes) else None,
     )
+    fitted.cal_scores = fitted.score(embeddings[split.cal])
+    fitted.clean_test_scores = fitted.score(embeddings[split.test])
+    return fitted
 
 
-def _pooled_for_split(
-    fitted: FittedSplit,
-    detector: str,
-    two_clean: np.ndarray,
-    sizes: tuple[int, ...],
-    target_fpr: float,
-    n_draws: int,
-) -> tuple[BatchResampler, np.ndarray]:
-    """The split's batches and the detector's clean thresholds, computed once per split."""
-    draws_key = ("draws", sizes, n_draws)
-    if draws_key not in fitted.pooled_cache:
-        fitted.pooled_cache[draws_key] = BatchResampler(two_clean.size, sizes, n_draws, [fitted.seed, 20_000])
-    draws = fitted.pooled_cache[draws_key]
-    thr_key = ("thresholds", detector, sizes, n_draws, target_fpr)
-    if thr_key not in fitted.pooled_cache:
-        fitted.pooled_cache[thr_key] = _pooled_thresholds(draws.means(two_clean), target_fpr)
-    return draws, fitted.pooled_cache[thr_key]
+@dataclass
+class Cell:
+    """One detector on one condition in one split."""
+
+    a_plus: float
+    a_fold: float
+    rep_plus: np.ndarray  # bootstrap replicates
+    rep_fold: np.ndarray
+    perm_plus: np.ndarray  # each test unit's contribution to a_plus - 1/2 (and to a_fold - 1/2)
+    perm_fold: np.ndarray
+    # the detector gives every modified vector the score of its clean version
+    identical: bool = False
+    # "<alpha>" -> {"one" | "two": {"fpr", "tpr", "rep_fpr", "rep_tpr"}}, supported operating points only
+    fixed_fpr: dict = field(default_factory=dict)
+    # batch size -> {"mw", "ks"}: fraction of modified batches rejected
+    pooled: dict = field(default_factory=dict)
 
 
-def score_condition(
-    fitted: FittedSplit,
-    condition: str,
-    modified_test: np.ndarray,
-    fprs: Sequence[float] = (0.05, 0.01),
-    pooled_sizes: Sequence[int] = POOLED_SIZES,
-    pooled_fpr: float = 0.05,
-    pooled_draws: int = 2000,
-) -> list[ConditionResult]:
+def _detector_cache(fitted: FittedSplit, name: str, fpr_levels: Sequence[float]) -> dict:
+    """Everything about a detector's clean scores that does not depend on the condition."""
+    key = ("detector", name, tuple(fpr_levels))
+    if key in fitted.cache:
+        return fitted.cache[key]
+    cal = fitted.cal_scores[name]
+    clean = fitted.clean_test_scores[name]
+    order = np.argsort(cal, kind="stable")
+    cal_sorted = cal[order]
+    cal_weights = fitted.cal_weights[:, order]
+    ones = np.ones((1, cal.size))
+    entry = {
+        "cal_sorted": cal_sorted,
+        "cal_weights": cal_weights,
+        "u_clean": _pit_rows(clean, cal_sorted, ones)[0],
+        "u_clean_rows": _pit_rows(clean, cal_sorted, cal_weights),
+        "thresholds": {},
+    }
+    n_cal, n_test = cal.size, clean.size
+    total = fitted.test_weights.sum(axis=1)
+    for alpha in fpr_levels:
+        if min(n_cal, n_test) < cfg.FPR_SUPPORT / alpha:
+            continue
+        sides = {}
+        for side, level in (("one", alpha), ("two", alpha / 2.0)):
+            upper = conformal_thresholds(cal_sorted, np.r_[ones, cal_weights], level, upper=True)
+            lower = (conformal_thresholds(cal_sorted, np.r_[ones, cal_weights], level, upper=False)
+                     if side == "two" else np.full(upper.shape, -np.inf))
+            hit = _beyond(clean, upper, lower)
+            sides[side] = {"upper": upper, "lower": lower, "fpr": float(hit[0].mean()),
+                           "rep_fpr": np.sum(fitted.test_weights * hit[1:], axis=1) / total}
+        entry["thresholds"][f"{alpha:g}"] = sides
+    fitted.cache[key] = entry
+    return entry
+
+
+def _beyond(scores: np.ndarray, upper: np.ndarray, lower: np.ndarray) -> np.ndarray:
+    """Rejections of each score under each row's thresholds, shape ``(rows, n)``."""
+    return (scores[None, :] > upper[:, None]) | (scores[None, :] < lower[:, None])
+
+
+def evaluate_condition(fitted: FittedSplit, modified_test: np.ndarray, fpr_levels: Sequence[float] = cfg.FPR_LEVELS,
+                       pooled: bool = True) -> dict[str, Cell]:
     """Score modified versions of the split's test vectors with every fitted detector.
 
-    Besides the per-vector AUCs and rates, each result carries the
-    batch-level statistics of the two-sided scores: the deflection ``d'``
-    with its standard error, the z-score of the shift and, unless
-    ``pooled_sizes`` is empty, the power
-    of a mean-score test on batches of those sizes (``pooled_power`` with
-    ``paired=True``; the same batches are used for every detector and
-    condition of a split).
+    ``modified_test[i]`` is the modified version of test record ``i``. Per
+    detector the result holds both statistics with their bootstrap
+    replicates, the per-unit terms of the permutation test, the fixed-FPR
+    operating points the folds support, and (unless ``pooled`` is false or
+    the split was fitted without batches) pooled detection rates.
     """
-    out: list[ConditionResult] = []
-    sizes = tuple(int(size) for size in pooled_sizes)
-    for name, det in fitted.detectors.items():
-        cal = fitted.cal_scores[name]
+    scores = fitted.score(modified_test)
+    doubled = fitted.cache.setdefault("doubled_weights", np.concatenate([fitted.test_weights, fitted.test_weights], axis=1))
+    total = fitted.test_weights.sum(axis=1)
+    n_units = fitted.n_test_units
+    out: dict[str, Cell] = {}
+    for name in fitted.names:
+        entry = _detector_cache(fitted, name, fpr_levels)
         clean = fitted.clean_test_scores[name]
-        mod = det.score(modified_test)
-        two_clean, two_mod, two_cal = centre(clean, cal), centre(mod, cal), centre(cal, cal)
-        if two_clean.size > 1:
-            d, d_se, shift_z = deflection(two_clean, two_mod, paired=True)
-        else:
-            # A test part of one record has no spread: the convention of a constant clean score
-            # (see ``deflection``), so that the protocol still runs on a corpus of three documents.
-            d = shift_z = _signed_ratio(float(two_mod.mean() - two_clean.mean()), 0.0)
-            d_se = 0.0
-        pooled: dict = {}
-        if sizes:
-            draws, thresholds = _pooled_for_split(fitted, name, two_clean, sizes, pooled_fpr, pooled_draws)
-            power = np.mean(draws.means(two_mod) > thresholds[:, None], axis=1)
-            pooled = {
-                "target_fpr": pooled_fpr,
-                "n_draws": pooled_draws,
-                "power": {str(size): float(p) for size, p in zip(sizes, power, strict=True)},
-            }
-        out.append(
-            ConditionResult(
-                condition=condition,
-                detector=name,
-                split_seed=fitted.seed,
-                n_train=int(fitted.split.train.size),
-                n_cal=int(fitted.split.cal.size),
-                n_test=int(fitted.split.test.size),
-                auc_one_sided=auc(clean, mod),
-                auc_two_sided=auc(two_clean, two_mod),
-                tpr={f"{a:g}": tpr_at_fpr(two_cal, two_clean, two_mod, a) for a in fprs},
-                deflection=d,
-                deflection_se=d_se,
-                shift_z=shift_z,
-                pooled=pooled,
-            )
+        mod = scores[name]
+        n = clean.size
+        both = np.r_[clean, mod]
+        ones = np.ones((1, entry["cal_sorted"].size))
+        u_mod = _pit_rows(mod, entry["cal_sorted"], ones)[0]
+        u_rows = np.concatenate([entry["u_clean_rows"], _pit_rows(mod, entry["cal_sorted"], entry["cal_weights"])], axis=1)
+        cell = Cell(
+            a_plus=auc_plus(clean, mod),
+            a_fold=auc_plus(entry["u_clean"], u_mod),
+            rep_plus=weighted_auc(both, doubled, n),
+            rep_fold=weighted_auc(u_rows, doubled, n),
+            perm_plus=paired_rank_contributions(clean, mod, fitted.test_unit, n_units),
+            perm_fold=paired_rank_contributions(entry["u_clean"], u_mod, fitted.test_unit, n_units),
+            identical=bool(np.array_equal(clean, mod)),
         )
+        for alpha, sides in entry["thresholds"].items():
+            cell.fixed_fpr[alpha] = {}
+            for side, thr in sides.items():
+                hit = _beyond(mod, thr["upper"], thr["lower"])
+                cell.fixed_fpr[alpha][side] = {
+                    "fpr": thr["fpr"], "rep_fpr": thr["rep_fpr"],
+                    "tpr": float(hit[0].mean()), "rep_tpr": np.sum(fitted.test_weights * hit[1:], axis=1) / total,
+                }
+        if pooled and fitted.pooled is not None:
+            cell.pooled = fitted.pooled.rates(fitted.cal_scores[name], mod)
+        out[name] = cell
     return out
 
 
-def summarise(results: Sequence[ConditionResult]) -> list[dict]:
-    """Aggregate per-split results into one row per (condition, detector).
+def null_control(fitted: FittedSplit) -> dict[str, dict]:
+    """Clean calibration scores against clean test scores, per detector.
 
-    Batch-level columns: ``deflection_mean`` / ``deflection_sd`` (mean and
-    spread of ``d'`` over splits), ``deflection_se_mean`` (its mean
-    within-split standard error) and ``shift_z_mean`` (mean z-score of the
-    shift); ``pooled_power_mean`` (mean power over splits, keyed by batch
-    size) and ``n_for_power_90`` (batch size at which that mean curve
-    reaches 0.9; ``None`` if it does not within the listed sizes, the
-    smallest listed size if it is already there). ``n_for_power_90`` is
-    computed for every row; quote it only where the shift is resolved
-    (``|shift_z_mean|`` of about two or more, or a clean score with no
-    spread), because otherwise the curve extrapolates sampling noise. The
-    test sets of different splits overlap, so these means are not more
-    certain than one split's value. ``d'`` and the z-score are infinite in
-    a split where the quantity they are scaled by has no spread while the
-    shift is not zero; the mean is then ``None`` and
-    ``deflection_nonfinite_splits`` / ``shift_z_nonfinite_splits`` count
-    such splits.
+    ``a_plus`` is 0.5 when the two folds are exchangeable; a value away from
+    0.5 measures how much documents differ from each other in this score,
+    which is the noise floor of every other row. Replicates resample the
+    documents of both folds. ``pooled`` holds the false-alarm rates of the
+    batch tests on clean test vectors.
     """
-    rows: dict[tuple[str, str], list[ConditionResult]] = {}
-    for r in results:
-        rows.setdefault((r.condition, r.detector), []).append(r)
-    table = []
-    for (condition, detector), rs in rows.items():
-        two = np.array([r.auc_two_sided for r in rs])
-        one = np.array([r.auc_one_sided for r in rs])
-        row = {
-            "condition": condition,
-            "detector": detector,
-            "n_splits": len(rs),
-            "n_train": int(np.mean([r.n_train for r in rs])),
-            "n_cal": int(np.mean([r.n_cal for r in rs])),
-            "n_test": int(np.mean([r.n_test for r in rs])),
-            "auc_two_sided_mean": float(two.mean()),
-            "auc_two_sided_sd": float(two.std(ddof=1)) if two.size > 1 else 0.0,
-            "auc_two_sided_min": float(two.min()),
-            "auc_two_sided_max": float(two.max()),
-            "auc_one_sided_mean": float(one.mean()),
-            "auc_one_sided_sd": float(one.std(ddof=1)) if one.size > 1 else 0.0,
+    weights = np.concatenate([fitted.cal_weights, fitted.test_weights], axis=1)
+    out = {}
+    for name in fitted.names:
+        cal, clean = fitted.cal_scores[name], fitted.clean_test_scores[name]
+        out[name] = {
+            "a_plus": auc_plus(cal, clean),
+            "rep_plus": weighted_auc(np.r_[cal, clean], weights, cal.size),
+            "pooled": fitted.pooled.rates(cal, clean) if fitted.pooled is not None else {},
         }
-        for key in rs[0].tpr:
-            tprs = np.array([r.tpr[key]["tpr"] for r in rs])
-            fprs = np.array([r.tpr[key]["realised_fpr"] for r in rs])
-            row[f"tpr_at_{key}_mean"] = float(tprs.mean())
-            row[f"realised_fpr_at_{key}_mean"] = float(fprs.mean())
-            row[f"tpr_at_{key}_supported"] = bool(all(r.tpr[key]["supported"] for r in rs))
-        defl = np.array([r.deflection for r in rs], dtype=np.float64)
-        finite = np.isfinite(defl)
-        row["deflection_mean"] = float(defl.mean()) if finite.all() else None
-        row["deflection_sd"] = (float(defl.std(ddof=1)) if defl.size > 1 else 0.0) if finite.all() else None
-        row["deflection_se_mean"] = float(np.mean([r.deflection_se for r in rs]))
-        row["deflection_nonfinite_splits"] = int((~finite).sum())
-        z = np.array([r.shift_z for r in rs], dtype=np.float64)
-        z_finite = np.isfinite(z)
-        row["shift_z_mean"] = float(z.mean()) if z_finite.all() else None
-        row["shift_z_nonfinite_splits"] = int((~z_finite).sum())
-        if all(r.pooled for r in rs):
-            sizes = list(rs[0].pooled["power"])
-            mean_power = {size: float(np.mean([r.pooled["power"][size] for r in rs])) for size in sizes}
-            row["pooled_target_fpr"] = rs[0].pooled["target_fpr"]
-            row["pooled_power_mean"] = mean_power
-            row["n_for_power_90"] = n_for_power([int(size) for size in sizes], [mean_power[size] for size in sizes], 0.9)
-        table.append(row)
-    return table
+    return out
 
 
-def results_to_dicts(results: Sequence[ConditionResult]) -> list[dict]:
-    return [asdict(r) for r in results]
+# --- aggregation over splits -------------------------------------------------
+
+
+def interval(replicates: np.ndarray, level: float = 0.95) -> tuple[float, float]:
+    """Central interval of the pooled bootstrap replicates (NaN replicates are ignored)."""
+    a = (1.0 - level) / 2.0
+    lo, hi = np.nanquantile(np.asarray(replicates, dtype=np.float64), [a, 1.0 - a])
+    return (float(lo), float(hi))
+
+
+def decide(rep_plus: np.ndarray, rep_fold: np.ndarray, level: float = cfg.DETECTION_LEVEL,
+           margin: float = cfg.EQUIVALENCE_MARGIN, alpha: float = cfg.ALPHA, family: int = 1) -> dict:
+    """The two decision rules on pooled bootstrap replicates.
+
+    ``detected``: the lower bound of ``A_plus`` is above ``level``, or its
+    upper bound is below ``1 - level``, or the lower bound of ``A_fold`` is
+    above ``level``; each bound is one-sided at ``alpha / (3 * family)``
+    (three ways to detect; ``family`` is the number of detectors when the
+    claim is "some detector detects"). ``at_chance``: the 95% intervals of
+    both statistics lie inside ``1/2 +- margin`` (all must hold, so no
+    correction is needed). Neither may hold: the cell is then undecided.
+    """
+    a = alpha / (3.0 * family)
+    lcb_plus, ucb_plus = np.nanquantile(rep_plus, [a, 1.0 - a])
+    lcb_fold = np.nanquantile(rep_fold, a)
+    how = "plus" if lcb_plus > level else "minus" if ucb_plus < 1.0 - level else "fold" if lcb_fold > level else None
+    lo_p, hi_p = interval(rep_plus)
+    lo_f, hi_f = interval(rep_fold)
+    at_chance = bool(0.5 - margin < lo_p and hi_p < 0.5 + margin and 0.5 - margin < lo_f and hi_f < 0.5 + margin)
+    return {"detected": how is not None, "how": how, "at_chance": at_chance}
+
+
+def crossing(deltas: np.ndarray, curves: np.ndarray, level: float) -> np.ndarray:
+    """``delta_hat``: where each curve rises above ``level`` for good.
+
+    ``curves`` has one row per curve over the increasing grid ``deltas``.
+    The result is the smallest displacement from which the curve stays
+    above ``level`` at every larger grid value, interpolated linearly in
+    ``log delta`` inside the interval where it crosses. Censored values:
+    ``inf`` if the curve is not above ``level`` at the largest grid value,
+    ``0`` if it is above at every grid value.
+    """
+    deltas = np.asarray(deltas, dtype=np.float64)
+    curves = np.atleast_2d(np.asarray(curves, dtype=np.float64))
+    above = curves > level
+    stays = np.logical_and.accumulate(above[:, ::-1], axis=1)[:, ::-1]
+    first = deltas.size - stays.sum(axis=1)  # index of the first grid value of the final run above the level
+    out = np.full(curves.shape[0], np.inf)
+    out[first == 0] = 0.0
+    inner = np.flatnonzero((first > 0) & (first < deltas.size))
+    if inner.size:
+        j = first[inner]
+        below, over = curves[inner, j - 1], curves[inner, j]
+        frac = (level - below) / (over - below)
+        out[inner] = np.exp(np.log(deltas[j - 1]) + frac * (np.log(deltas[j]) - np.log(deltas[j - 1])))
+    return out
+
+
+def chain_from_top(deltas: Sequence[float], holds: Sequence[bool]) -> float | None:
+    """``delta_detect``: going down from the largest displacement while the rule holds, the last one reached.
+
+    The hypotheses are tested in a fixed order, so no correction is needed
+    along the curve. ``None`` if the rule fails at the largest displacement.
+    """
+    last = None
+    for delta, ok in zip(reversed(list(deltas)), reversed(list(holds)), strict=True):
+        if not ok:
+            break
+        last = float(delta)
+    return last
+
+
+def chain_from_bottom(deltas: Sequence[float], holds: Sequence[bool]) -> float | None:
+    """``delta_safe``: going up from the smallest displacement while the rule holds, the last one reached."""
+    last = None
+    for delta, ok in zip(deltas, holds, strict=True):
+        if not ok:
+            break
+        last = float(delta)
+    return last
+
+
+def summarise_cells(cells: Sequence[Cell], n_units: int, n_test_units: float, family: int = 1) -> dict:
+    """One (condition, detector) over all splits.
+
+    ``n_units`` is the number of resampling units in the corpus. With fewer
+    than ``MIN_UNITS_FOR_INTERVAL`` no interval and no decision is given
+    (``interval`` is ``None``): the spread over splits is reported instead
+    and a table must say why. ``identical`` says that the detector's score
+    did not change for any record in any split. When ``A_plus`` is exactly
+    0 or 1 in every replicate the interval would be a single point, so
+    ``degenerate`` is set and ``new_unit_bound`` gives the 95% upper bound
+    on the rate at which a new document breaks the perfect ordering
+    (``n_test_units`` documents were seen without one).
+
+    ``decision`` holds the two rules per detection level for this detector
+    alone (used along one detector's curve); ``decision_family`` is the
+    primary level with the bounds corrected for ``family`` detectors (used
+    for "some detector detects").
+    """
+    plus = np.array([c.a_plus for c in cells])
+    fold = np.array([c.a_fold for c in cells])
+    row: dict = {
+        "n_splits": len(cells),
+        "a_plus": float(plus.mean()), "a_fold": float(fold.mean()),
+        "a_plus_splits": [float(plus.min()), float(np.median(plus)), float(plus.max())],
+        "a_fold_splits": [float(fold.min()), float(np.median(fold)), float(fold.max())],
+        "interval": None,
+        "identical": bool(all(c.identical for c in cells)),
+    }
+    if n_units < cfg.MIN_UNITS_FOR_INTERVAL:
+        return row
+    rep_plus = np.concatenate([c.rep_plus for c in cells])
+    rep_fold = np.concatenate([c.rep_fold for c in cells])
+    row["interval"] = {"a_plus": list(interval(rep_plus)), "a_fold": list(interval(rep_fold))}
+    perfect = plus.min() == plus.max() and plus[0] in (0.0, 1.0)
+    row["degenerate"] = bool(perfect and np.nanmin(rep_plus) == np.nanmax(rep_plus))
+    if row["degenerate"]:
+        row["new_unit_bound"] = zero_event_bound(int(round(n_test_units)))
+    row["decision"] = {f"{level:g}": decide(rep_plus, rep_fold, level=level)
+                       for level in (cfg.DETECTION_LEVEL, *cfg.SENSITIVITY_LEVELS)}
+    row["decision_family"] = decide(rep_plus, rep_fold, family=family)
+    return row

@@ -20,6 +20,9 @@ vectors and then checked per vector:
 * ``DiagonalMahalanobisDetector``: the same idea over all coordinates, each
   standardised by its own clean spread.
 
+* ``RepeatedValueDetector``: on a coarse value grid many coordinates of a
+  vector share a value with another coordinate; an edit changes how many.
+
 All are cheap to run and all are evaded by a writer who knows them (a
 norm-preserving, on-grid encoder that leaves near-constant coordinates
 alone), so they bound naive attackers only.
@@ -126,3 +129,43 @@ class DiagonalMahalanobisDetector:
             raise RuntimeError("Detector must be fit before scoring")
         z = (np.asarray(embeddings, dtype=np.float64) - self.mean_) / self.std_
         return np.mean(z**2, axis=1)
+
+
+class RepeatedValueDetector:
+    """Score = number of coordinates whose value occurs more than once in the vector.
+
+    Values are compared at the narrowest float type that holds every clean
+    value exactly (found in ``fit``, as in ``PrecisionGridDetector``), so
+    that a float16-exact vector is compared on its own grid. The score moves
+    in either direction under an edit: noise computed in a wider type breaks
+    repeats, an encoder that rounds to a coarser set creates them. The
+    declared direction is "more repeats = higher"; the opposite one is seen
+    by the folded statistic of the evaluation.
+    """
+
+    def __init__(self) -> None:
+        self.precision_: str | None = None
+
+    def fit(self, clean_embeddings: np.ndarray) -> RepeatedValueDetector:
+        x = np.asarray(clean_embeddings, dtype=np.float64)
+        self.precision_ = "f64"
+        for name, ftype in _FLOAT_TYPES.items():
+            if np.array_equal(x.astype(ftype).astype(np.float64), x):
+                self.precision_ = name
+                break
+        return self
+
+    def score(self, embeddings: np.ndarray) -> np.ndarray:
+        if self.precision_ is None:
+            raise RuntimeError("Detector must be fit before scoring")
+        x = np.asarray(embeddings, dtype=np.float64)
+        if self.precision_ != "f64":
+            x = x.astype(_FLOAT_TYPES[self.precision_])
+        if x.shape[1] < 2:
+            return np.zeros(x.shape[0])
+        ordered = np.sort(x, axis=1)
+        same = ordered[:, 1:] == ordered[:, :-1]
+        repeated = np.zeros(ordered.shape, dtype=bool)
+        repeated[:, 1:] |= same
+        repeated[:, :-1] |= same
+        return repeated.sum(axis=1).astype(np.float64)
