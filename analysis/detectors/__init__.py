@@ -12,7 +12,8 @@ offer ``decide(embeddings, threshold)``.
 Detectors are intentionally simple and reproducible so they can serve as
 peer-review-friendly comparison baselines for steganographic evasion claims.
 
-``invariants`` holds checks that need no density model (norm, value grid),
+``invariants`` holds checks that need no density model (norm, value grid,
+repeated values),
 ``geometry`` the usual stronger baselines for embedding spaces (k-nearest
 neighbour distance, Mahalanobis distance in a PCA subspace, z-scores along
 the smallest-variance directions), and ``supervised`` the scheme-aware
@@ -25,6 +26,7 @@ from .invariants import (
     LowVarianceCoordinateDetector,
     NormInvariantDetector,
     PrecisionGridDetector,
+    RepeatedValueDetector,
 )
 from .isolation_forest_detector import IsolationForestDetector
 from .one_class_svm_detector import OneClassSVMDetector
@@ -39,4 +41,5 @@ __all__ = [
     "NormInvariantDetector",
     "OneClassSVMDetector",
     "PrecisionGridDetector",
+    "RepeatedValueDetector",
 ]

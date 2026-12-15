@@ -39,19 +39,27 @@ class KNNDistanceDetector:
         self._train_sq = np.einsum("ij,ij->i", self._train, self._train)
         return self
 
-    def score(self, embeddings: np.ndarray) -> np.ndarray:
+    def kth_distances(self, embeddings: np.ndarray, ks: tuple[int, ...] | list[int]) -> np.ndarray:
+        """Distance to the k-th nearest clean training vector for every ``k`` in ``ks``, shape ``(n, len(ks))``.
+
+        One pass over the training set serves all ``ks``; each ``k`` is capped
+        at the number of training vectors.
+        """
         if self._train is None or self._train_sq is None:
             raise RuntimeError("Detector must be fit before scoring")
         x = np.asarray(embeddings, dtype=np.float64)
-        out = np.empty(x.shape[0])
-        k = min(self.k, self._train.shape[0])
+        capped = [min(int(k), self._train.shape[0]) - 1 for k in ks]
+        out = np.empty((x.shape[0], len(capped)))
         for start in range(0, x.shape[0], self.block):
             xb = x[start : start + self.block]
             sq = np.einsum("ij,ij->i", xb, xb)[:, None] + self._train_sq[None, :] - 2.0 * (xb @ self._train.T)
             np.maximum(sq, 0.0, out=sq)
-            kth = np.partition(sq, k - 1, axis=1)[:, k - 1]
+            kth = np.partition(sq, sorted(set(capped)), axis=1)[:, capped]
             out[start : start + self.block] = np.sqrt(kth)
         return out
+
+    def score(self, embeddings: np.ndarray) -> np.ndarray:
+        return self.kth_distances(embeddings, (self.k,))[:, 0]
 
 
 class MahalanobisPCADetector:
