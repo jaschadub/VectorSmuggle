@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2025-2026 Jascha Wanger / Tarnover, LLC
 # SPDX-License-Identifier: Apache-2.0
-"""Detector resolution versus channel operating points (protocol version 2).
+"""Detector resolution versus channel operating points (protocol version 3).
 
 Two questions, one protocol (``analysis/evalkit.py``, constants in
 ``analysis/eval_config.py``):
@@ -294,7 +294,7 @@ def run_split(seed: int) -> dict:
         "names": fitted.names,
         "not_applicable": fitted.not_applicable,
         "test_unit_ids": fitted.test_unit_ids,
-        "pooled_resampled": dict(fitted.pooled.resampled) if fitted.pooled is not None else {},
+        "pooled_sizes": sorted(fitted.pooled.membership) if fitted.pooled is not None else [],
         "conditions": conditions,
         "cells": cells,
         "null": ek.null_control(fitted),
@@ -330,15 +330,32 @@ def permutation_p_values(per_split: list[dict], names: list[str], cond_names: li
 
 
 def _mean_rates(dicts: list[dict]) -> dict:
-    """Mean over splits of ``{size: {test: rate}}``."""
-    if not dicts or not dicts[0]:
+    """Mean over splits of ``{size: {test: rate}}``, for the batch sizes every split ran."""
+    if not dicts:
         return {}
-    return {str(size): {test: float(np.mean([d[size][test] for d in dicts])) for test in dicts[0][size]} for size in dicts[0]}
+    sizes = set(dicts[0]).intersection(*(set(d) for d in dicts[1:]))
+    return {str(size): {test: float(np.mean([d[size][test] for d in dicts])) for test in dicts[0][size]} for size in sorted(sizes)}
+
+
+def common_names(per_split: list[dict]) -> tuple[list[str], dict[str, int]]:
+    """Detectors every split ran, and for the others in how many splits they ran.
+
+    Applicability depends on the size of a fold, which varies a little with
+    the seed. A detector that some splits could not run is left out of the
+    tables and reported with its count instead of being averaged over the
+    splits that happened to have it.
+    """
+    counts: dict[str, int] = {}
+    for s in per_split:
+        for name in s["names"]:
+            counts[name] = counts.get(name, 0) + 1
+    names = [name for name in counts if counts[name] == len(per_split)]
+    return names, {name: k for name, k in counts.items() if k < len(per_split)}
 
 
 def aggregate(per_split: list[dict], n_units: int, seed: int) -> dict:
     """Rows per (condition, detector), null controls, and per-condition facts, over all splits."""
-    names = per_split[0]["names"]
+    names, partial = common_names(per_split)
     cond_names: list[str] = []
     info: dict[str, dict] = {}
     for s in per_split:
@@ -367,7 +384,13 @@ def aggregate(per_split: list[dict], n_units: int, seed: int) -> dict:
             row["p_fold"] = p_values[(cond, name)]["perm_fold"]
             row["pooled"] = _mean_rates([c.pooled for c in cells])
             row["fixed_fpr"] = {}
-            for alpha in cells[0].fixed_fpr:
+            # a level is reported only when every split supports it (fold sizes vary a little with the seed)
+            levels = sorted({alpha for c in cells for alpha in c.fixed_fpr}, key=float, reverse=True)
+            row["fixed_fpr_partial"] = {alpha: sum(alpha in c.fixed_fpr for c in cells) for alpha in levels
+                                        if not all(alpha in c.fixed_fpr for c in cells)}
+            for alpha in levels:
+                if alpha in row["fixed_fpr_partial"]:
+                    continue
                 row["fixed_fpr"][alpha] = {}
                 for side in ("one", "two"):
                     pts = [c.fixed_fpr[alpha][side] for c in cells]
@@ -386,7 +409,16 @@ def aggregate(per_split: list[dict], n_units: int, seed: int) -> dict:
                       "interval": (list(ek.interval(np.concatenate([s["null"][name]["rep_plus"] for s in per_split])))
                                    if n_units >= cfg.MIN_UNITS_FOR_INTERVAL else None),
                       "pooled": _mean_rates([s["null"][name]["pooled"] for s in per_split])}
-    return {"names": names, "conditions": conditions, "table": table, "null": null, "replicates": replicates}
+    pooled_sizes = sorted(set(per_split[0].get("pooled_sizes", [])).intersection(*(set(s.get("pooled_sizes", [])) for s in per_split[1:])))
+    return {"names": names, "partial_detectors": partial, "conditions": conditions, "table": table, "null": null,
+            "replicates": replicates, "pooled_sizes": pooled_sizes}
+
+
+def _crossings(deltas: np.ndarray, curves: np.ndarray, level: float, either: bool) -> tuple[np.ndarray, np.ndarray]:
+    """``delta_hat`` of every curve and whether it is a falling one (possible only with ``either``)."""
+    if either:
+        return ek.crossing_either(deltas, curves, level)
+    return ek.crossing(deltas, curves, level), np.zeros(np.atleast_2d(curves).shape[0], dtype=bool)
 
 
 def resolution(agg: dict) -> dict:
@@ -399,17 +431,30 @@ def resolution(agg: dict) -> dict:
         if len(reached) < 2:
             continue
         deltas = np.array([e["delta_mean"] for _, e in reached])
-        out[kind] = {"delta_max_reached": float(deltas[-1]), "n_grid": len(reached), "saturated": len(reached) < len(grid), "detectors": {}}
+        out[kind] = {"delta_max_reached": float(deltas[-1]), "delta_min_reached": float(deltas[0]), "n_grid": len(reached),
+                     "saturated": len(reached) < len(grid), "detectors": {}}
         for name in agg["names"]:
             cell_rows = [rows[(c, name)] for c, _ in reached]
             entry: dict = {}
             for stat, column in (("a_plus", 0), ("a_fold", 1)):
                 curve = np.array([r[stat] for r in cell_rows])
+                # A+ may leave 1/2 downwards (a score that drops under an edit), which the decision rule counts as
+                # detected; the folded statistic has one direction
+                either = stat == "a_plus"
                 for level in (cfg.DETECTION_LEVEL, *cfg.SENSITIVITY_LEVELS):
-                    item = {"value": float(ek.crossing(deltas, curve, level)[0])}
+                    value, falling = _crossings(deltas, curve, level, either)
+                    item = {"value": float(value[0]), "falling": bool(falling[0])}
+                    # a curve that is beyond the level somewhere but not at the largest displacement has no delta_hat;
+                    # the window says where it is, so that such a detector is not read as blind
+                    beyond = (curve > level) | ((curve < 1.0 - level) if either else False)
+                    if math.isinf(item["value"]) and np.any(beyond):
+                        where = np.flatnonzero(beyond)
+                        item["window"] = [float(deltas[where[0]]), float(deltas[where[-1]])]
+                        item["window_falling"] = bool(curve[where[0]] < 0.5)
                     if cell_rows[0]["interval"] is not None:
                         reps = np.stack([agg["replicates"][(c, name)][column] for c, _ in reached], axis=1)
-                        lo, hi = np.quantile(ek.crossing(deltas, reps, level), [0.025, 0.975], method="nearest")
+                        reps = reps[~np.isnan(reps).any(axis=1)]
+                        lo, hi = np.quantile(_crossings(deltas, reps, level, either)[0], [0.025, 0.975], method="nearest")
                         item["interval"] = [float(lo), float(hi)]
                     entry[f"delta_hat_{stat}_{level:g}"] = item
             if cell_rows[0]["interval"] is not None:
@@ -431,25 +476,44 @@ def verdict(rows: list[dict]) -> dict:
     undecided = [r["detector"] for r in rows if not r["decision"][level]["at_chance"]]
     if undecided:
         return {"text": "not detected; not shown to be at chance for " + ", ".join(undecided), "detected_by": [], "at_chance": False}
-    p_min = min(min(r["p_plus"], r["p_fold"]) for r in rows)
-    return {"text": f"not detected; at chance within {cfg.EQUIVALENCE_MARGIN:g} for all {len(rows)} detectors "
-                    f"(smallest permutation p = {p_min:.3g}, uncorrected)", "detected_by": [], "at_chance": True}
+    return {"text": f"not detected; at chance within {cfg.EQUIVALENCE_MARGIN:g} for all {len(rows)} detectors",
+            "detected_by": [], "at_chance": True, "p_min": min(min(r["p_plus"], r["p_fold"]) for r in rows)}
 
 
 # --- report ----------------------------------------------------------------------
 
 
-def _fmt_delta(value: float | None, lo: float | None = None, hi: float | None = None, top: float | None = None) -> str:
+def _fmt_delta(value: float | None, lo: float | None = None, hi: float | None = None, top: float | None = None,
+               bottom: float | None = None, falling: bool = False) -> str:
     def one(v: float) -> str:
         if v == 0.0:
-            return f"<{cfg.DELTA_GRID[0]:.0e}"
+            return f"<{bottom:.2g}" if bottom is not None else "<min"
         if math.isinf(v):
             return f">{top:.2g}" if top is not None else ">max"
         return f"{v:.2g}"
 
     if value is None:
         return "—"
-    return one(value) if lo is None else f"{one(value)} [{one(lo)}, {one(hi)}]"
+    mark = "↓" if falling and value is not None and not math.isinf(value) else ""
+    return one(value) + mark if lo is None else f"{one(value)}{mark} [{one(lo)}, {one(hi)}]"
+
+
+def _fmt_hat(item: dict | None, entry: dict, with_interval: bool = True) -> str:
+    """One ``delta_hat`` of the resolution summary."""
+    if item is None:
+        return "n/a"
+    lo, hi = (item.get("interval") or (None, None)) if with_interval else (None, None)
+    return _fmt_delta(item["value"], lo, hi, top=entry["delta_max_reached"], bottom=entry.get("delta_min_reached"),
+                      falling=item.get("falling", False))
+
+
+def _spread(value: float, lo: float, hi: float, pattern: str) -> str:
+    """Estimate with its bounds, with as many decimals as it takes for the three not to print alike."""
+    for digits in (2, 3, 4):
+        v, a, b = (f"{x:.{digits}f}" for x in (value, lo, hi))
+        if lo == hi or not a == v == b:
+            break
+    return f"{v} " + pattern.format(a, b)
 
 
 def _cell(row: dict | None, stat: str) -> str:
@@ -458,19 +522,21 @@ def _cell(row: dict | None, stat: str) -> str:
     if row["identical"]:
         return "="
     value = row[stat]
+    if value is None or math.isnan(value):
+        return "n/a"
     if row["interval"] is None:
         lo, _, hi = row[f"{stat}_splits"]
-        return f"{value:.2f} ({lo:.2f}–{hi:.2f})"
-    if row.get("degenerate") and stat == "a_plus":
+        return _spread(value, lo, hi, "({}–{})")
+    if row.get("degenerate" if stat == "a_plus" else "degenerate_fold"):
         return f"{value:.2f}†"
     lo, hi = row["interval"][stat]
-    return f"{value:.2f} [{lo:.2f}, {hi:.2f}]"
+    return _spread(value, lo, hi, "[{}, {}]")
 
 
-def _rate_pair(rates: dict, size: str) -> str:
-    if not rates:
+def _rate_pair(rates: dict, size: str, digits: int = 2) -> str:
+    if not rates or size not in rates:
         return "—"
-    return f"{rates[size]['mw']:.2f} / {rates[size]['ks']:.2f}"
+    return f"{rates[size]['mw']:.{digits}f} / {rates[size]['ks']:.{digits}f}"
 
 
 def write_report(out_dir: Path, summary: dict) -> None:
@@ -497,20 +563,27 @@ def write_report(out_dir: Path, summary: dict) -> None:
               f"calibration and {sizes['test']} test vectors ({sizes['test_units']} test units); {summary['n_bootstrap']} bootstrap "
               f"replicates per split. Configuration commit `{summary['git']['commit']}`"
               + (" (working tree had uncommitted changes)" if summary["git"]["dirty"] else "") + ".")
-    md.append("- `A+`: probability that a modified vector scores above a clean one in the detector's declared direction. `Af`: the "
-              "same for the score folded around the middle of the clean calibration scores (sees changes in either direction). "
-              "0.50 is chance for both.")
+    other = ("another chunk (a vector is never compared with its own clean version)" if summary["split_mode"] == "chunk" else
+             "another document (pairs inside one document, and a vector against its own clean version, are left out: an auditor "
+             "of a new document holds no clean chunk of it)")
+    md.append(f"- `A+`: probability that a modified vector scores above a clean vector of {other}, in the detector's declared "
+              "direction. `Af`: the same for the score folded around the middle of the clean calibration scores (sees changes in "
+              "either direction). 0.50 is chance for both.")
     if with_intervals:
-        md.append("- Cells: mean over splits [95% interval from the pooled split x document bootstrap]. `=`: the detector gives every "
-                  "modified vector the score of its clean version. `†`: every pair is ordered the same way in every replicate; "
-                  f"with about {sizes['test_units']} test units the 95% upper bound on the rate at which a new unit breaks that is "
-                  f"{ek.zero_event_bound(int(round(sizes['test_units']))):.2%}.")
+        md.append("- Cells: mean over splits [conservative 95% interval: the central 95% of the single-split bootstrap replicates "
+                  "pooled over splits, about twice as wide as the sampling spread of the mean needs; not a standard error]. `=`: "
+                  "the detector gives every modified vector the score of its clean version. `†`: exactly 0 or 1 in every split and "
+                  f"every replicate (no pair among the about {sizes['test_units']} test units of a split is ordered the other "
+                  "way), so no interval is printed.")
     else:
         md.append(f"- **No intervals and no decisions**: {summary['n_units']} units do not support an interval for the new-unit "
                   "estimand. Cells: mean over splits (smallest–largest split). `=`: the detector gives every modified vector the "
                   "score of its clean version.")
     for name, reason in summary["not_applicable"].items():
         md.append(f"- `{name}` is not applicable: {reason}.")
+    for name, k in summary.get("partial_detectors", {}).items():
+        md.append(f"- `{name}` could run in {k} of {summary['n_splits']} splits only (its applicability depends on the fold size) and "
+                  "is left out of the tables.")
     if summary["overrides"]:
         md.append(f"- **Deviations from the frozen configuration**: {summary['overrides']}.")
 
@@ -536,19 +609,28 @@ def write_report(out_dir: Path, summary: dict) -> None:
               ", ".join(f"`{cls}` for {fam}" for fam, cls in cfg.MATCHING_CLASS.items()) + ".\n")
     md.append(f"`delta_hat({primary})`: displacement from which the mean curve stays above {primary}, interpolated in log delta"
               + (", with the 95% interval of the same quantity over bootstrap replicate curves" if with_intervals else "")
-              + f". `>x`: not reached at the largest displacement x the class reaches; `<{cfg.DELTA_GRID[0]:.0e}`: above at "
-              "every grid value.\n")
+              + ". `>x`: not reached at the largest displacement x the class reaches; `<x`: beyond the level already at the "
+              f"smallest realised displacement x; `↓` (A+ only): the curve falls, i.e. the displacement is where A+ goes below "
+              f"{1 - cfg.DETECTION_LEVEL:g} for good (the detector's score drops under the edit, which the decision rule counts as "
+              "detected).\n")
     for stat, label in (("a_plus", "A+"), ("a_fold", "Af")):
         md.append(f"**delta_hat({primary}) on {label}**\n")
         md += ["| class " + head, "|---|" + sep]
         for kind, entry in res.items():
-            cells = []
-            for d in detectors:
-                item = entry["detectors"].get(d, {}).get(f"delta_hat_{stat}_{primary}")
-                cells.append("n/a" if item is None else _fmt_delta(item["value"], *(item.get("interval") or (None, None)),
-                                                                   top=entry["delta_max_reached"]))
+            cells = [_fmt_hat(entry["detectors"].get(d, {}).get(f"delta_hat_{stat}_{primary}"), entry) for d in detectors]
             md.append(f"| {kind} | " + " | ".join(cells) + " |")
         md.append("")
+        windows = []
+        for kind, entry in res.items():
+            for d in detectors:
+                item = entry["detectors"].get(d, {}).get(f"delta_hat_{stat}_{primary}") or {}
+                if "window" in item:
+                    lo, hi = item["window"]
+                    side = f"below {1 - cfg.DETECTION_LEVEL:g}" if item["window_falling"] else f"above {primary}"
+                    windows.append(f"`{d}` on {kind}: {label} {side} from {lo:.2g} to {hi:.2g}")
+        if windows:
+            md.append("Beyond the level inside a window of displacements only, hence no `delta_hat` (the curve returns towards "
+                      "0.5 at larger displacements): " + "; ".join(windows) + ".\n")
     if with_intervals:
         md.append(f"**delta_detect** (down to this displacement the rule \"detected at {primary}\" holds at every grid value; `—`: "
                   "it does not hold at the largest) and **delta_safe** (up to this displacement both statistics are within "
@@ -567,16 +649,16 @@ def write_report(out_dir: Path, summary: dict) -> None:
     for kind, entry in res.items():
         cells = []
         for members in families.values():
-            best = min(((entry["detectors"][d][f"delta_hat_{stat}_{primary}"]["value"], d) for d in members
-                        for stat in ("a_plus", "a_fold")), key=lambda pair: pair[0])
-            cells.append(f"{_fmt_delta(best[0], top=entry['delta_max_reached'])} ({best[1]})")
+            best = min(((entry["detectors"][d][f"delta_hat_{stat}_{primary}"], d) for d in members for stat in ("a_plus", "a_fold")),
+                       key=lambda pair: pair[0]["value"])
+            cells.append(f"{_fmt_hat(best[0], entry, with_interval=False)} ({best[1]})")
         md.append(f"| {kind} | " + " | ".join(cells) + " |")
     md.append("\nSensitivity of `delta_hat` to the level, on A+ (levels " + ", ".join(f"{lv:g}" for lv in cfg.SENSITIVITY_LEVELS) + "):\n")
     md += ["| class | level " + head, "|---|---:|" + sep]
     for kind, entry in res.items():
         for level in cfg.SENSITIVITY_LEVELS:
-            cells = [_fmt_delta(entry["detectors"][d][f"delta_hat_a_plus_{level:g}"]["value"], top=entry["delta_max_reached"])
-                     if d in entry["detectors"] else "n/a" for d in detectors]
+            cells = [_fmt_hat(entry["detectors"].get(d, {}).get(f"delta_hat_a_plus_{level:g}"), entry, with_interval=False)
+                     for d in detectors]
             md.append(f"| {kind} | {level:g} | " + " | ".join(cells) + " |")
     for stat, label in (("a_plus", "A+"), ("a_fold", "Af")):
         md.append(f"\n### Curves: {label}\n")
@@ -598,11 +680,13 @@ def write_report(out_dir: Path, summary: dict) -> None:
     channels = [(name, c) for name, c in cond.items() if c["family"] in CHANNEL_FAMILIES]
     md.append("\n## 3. Channels\n")
     md.append("Distinct random payload per vector. Bit errors are counted after rounding to the storage precision, over all test "
-              "vectors of all splits; with none seen the 95% upper bound on the bit error rate is given. \"On grid\" is the fraction "
-              "of stored values on the model's native value grid.")
+              "vectors of all splits; with none seen the 95% upper bound on the bit error rate is given (it treats every bit "
+              "as an independent trial). \"On grid\" is the fraction of stored values on the model's native value grid.")
     md.append(f"Verdicts use the decision rules: detected at {primary} by some detector with the bounds corrected for "
               f"{len(detectors)} detectors; at chance only if every detector's two intervals lie within "
-              f"{cfg.EQUIVALENCE_MARGIN:g} of 0.5. They speak for these detectors at these sample sizes only.\n")
+              f"{cfg.EQUIVALENCE_MARGIN:g} of 0.5. They speak for these detectors at these sample sizes only. \"At chance\" is "
+              "a statement about that margin: the paired permutation test of section 6 can reject at differences far inside "
+              "it.\n")
     md += ["| channel | blind | payload B/vector | bit errors / bits | delta | cos | on grid | verdict |",
            "|---|:---:|---:|---:|---:|---:|---:|---|"]
     for name, c in channels:
@@ -624,10 +708,16 @@ def write_report(out_dir: Path, summary: dict) -> None:
               f"the level (two-sided). A level is reported only with at least {cfg.FPR_SUPPORT} / alpha calibration vectors and as "
               "many clean test vectors. False-positive rates relevant to a store of millions of vectors (1e-4 and below) cannot be "
               "evaluated on a corpus of this size.\n")
-    unsupported = [f"{a:g}" for a in cfg.FPR_LEVELS if f"{a:g}" not in supported]
+    partial_levels: dict[str, int] = {}
+    for r in summary["table"]:
+        partial_levels.update(r.get("fixed_fpr_partial", {}))
+    unsupported = [f"{a:g}" for a in cfg.FPR_LEVELS if f"{a:g}" not in supported and f"{a:g}" not in partial_levels]
     if unsupported:
         md.append(f"Not supported here (about {sizes['cal']} calibration and {sizes['test']} test vectors): alpha = "
                   + ", ".join(unsupported) + ".\n")
+    for alpha, k in partial_levels.items():
+        md.append(f"alpha = {alpha}: the folds of {k} of {summary['n_splits']} splits support it (fold sizes vary with the seed); a "
+                  "level is reported only when every split does.\n")
     for alpha in supported:
         for side, label in (("one", "one-sided"), ("two", "two-sided")):
             md.append(f"**alpha = {alpha}, {label}**: realised false-positive rate on clean test vectors, then detection rate per "
@@ -648,19 +738,21 @@ def write_report(out_dir: Path, summary: dict) -> None:
             md.append("")
 
     md.append("\n## 5. Pooled detection\n")
-    if summary["pooled_sizes"]:
+    if summary["pooled_requested"]:
         md.append("An auditor of a store sees many vectors. Cells: fraction of "
                   f"{cfg.POOLED_BATCHES} random batches of N vectors that a two-sided Mann-Whitney test / a Kolmogorov-Smirnov test "
-                  f"tells apart from the clean calibration scores at alpha = {cfg.POOLED_ALPHA:g}, mean over splits. The first row is "
-                  "the same audit on batches of *clean* test vectors: its rate is the false-alarm rate, and a detection rate means "
-                  "something only where it is well above it. Every vector of a batch is modified.\n")
+                  f"of nominal level {cfg.POOLED_ALPHA:g} rejects against the clean calibration scores, mean over splits. The first "
+                  "row is the same audit on batches of *clean* test vectors: it is the level the audit actually has here "
+                  "(calibration and test documents differ), and a detection rate means something only where it is well above it. "
+                  "Every vector of a batch is modified. Batches are drawn without replacement from the test fold, so a size above "
+                  "the fold is not run.\n")
+        for size in summary["pooled_unsupported"]:
+            md.append(f"**N = {size}**: not run; it needs {size} test vectors and a split has about {sizes['test']}.\n")
         for size in summary["pooled_sizes"]:
-            resampled = summary["pooled_resampled"].get(str(size))
-            md.append(f"**N = {size}**" + (f" (more than the {sizes['test']} test vectors of a split: batches repeat vectors, an "
-                                           "extrapolation)" if resampled else "") + "\n")
+            md.append(f"**N = {size}**\n")
             md += ["| " + head, "|---|" + sep]
-            md.append("| *clean batches (false alarms)* | "
-                      + " | ".join(_rate_pair(summary["null"][d]["pooled"], str(size)) for d in detectors) + " |")
+            md.append("| *clean batches (realised level)* | "
+                      + " | ".join(_rate_pair(summary["null"][d]["pooled"], str(size), digits=3) for d in detectors) + " |")
             for name, _ in channels:
                 md.append(f"| {name} | " + " | ".join(_rate_pair(table[(name, d)]["pooled"], str(size)) for d in detectors) + " |")
             md.append("")
@@ -669,17 +761,20 @@ def write_report(out_dir: Path, summary: dict) -> None:
 
     md.append("\n## 6. Null controls\n")
     md.append("Clean calibration scores against clean test scores (A+; 0.50 when documents are exchangeable). A value away from "
-              "0.50 is how much documents differ from each other in that score: the noise floor of every row above.\n")
+              "0.50 is how much documents differ from each other in that score. It is the noise floor of the comparisons with "
+              "calibration scores (sections 4 and 5), not of sections 1 to 3, which compare test records with each other.\n")
     md += ["| " + head, "|---|" + sep]
     cells = []
     for d in detectors:
         item = summary["null"][d]
-        cells.append(f"{item['a_plus']:.2f} [{item['interval'][0]:.2f}, {item['interval'][1]:.2f}]" if item["interval"]
-                     else f"{item['a_plus']:.2f} ({item['a_plus_splits'][0]:.2f}–{item['a_plus_splits'][2]:.2f})")
+        cells.append(_spread(item["a_plus"], *item["interval"], "[{}, {}]") if item["interval"]
+                     else _spread(item["a_plus"], item["a_plus_splits"][0], item["a_plus_splits"][2], "({}–{})"))
     md.append("| *calibration vs test* | " + " | ".join(cells) + " |")
     md.append(f"\nPaired sign-flip permutation p-values ({cfg.N_PERMUTATIONS} permutations, units as blocks, statistic: mean over "
-              "splits) are in `cells.csv` for every cell (`p_plus`, `p_fold`); section 3 quotes the smallest one of each channel "
-              "that is reported as at chance.")
+              "splits) are in `cells.csv` for every cell (`p_plus`, `p_fold`), and the smallest one of each channel reported as at "
+              "chance is in `summary.json`. They test the sharp hypothesis that the edit changes no score at all. In this paired "
+              "design the test rejects at differences in A+ of a few ten-thousandths, far inside the equivalence margin, so a "
+              "small p-value next to an \"at chance\" verdict is not a contradiction.")
     md.append(f"\nRun time: {summary['seconds']:.0f} s wall clock with {summary['jobs']} worker(s); "
               f"{summary['split_seconds_mean']:.0f} s per split on one core (mean).")
     (out_dir / "report.md").write_text("\n".join(md) + "\n")
@@ -689,17 +784,18 @@ def write_cells(out_dir: Path, summary: dict) -> None:
     """Every (condition, detector) as one CSV row."""
     with (out_dir / "cells.csv").open("w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
-        writer.writerow(["condition", "family", "delta_mean", "detector", "n_splits", "a_plus", "a_plus_lo", "a_plus_hi", "a_fold",
-                         "a_fold_lo", "a_fold_hi", "a_plus_split_min", "a_plus_split_max", "identical", "degenerate", "detected",
-                         "how", "at_chance", "p_plus", "p_fold"])
+        writer.writerow(["condition", "family", "delta_mean", "detector", "n_splits", "n_splits_defined", "a_plus", "a_plus_lo",
+                         "a_plus_hi", "a_fold", "a_fold_lo", "a_fold_hi", "a_plus_split_min", "a_plus_split_max", "identical",
+                         "degenerate", "detected_single", "how", "detected_family", "at_chance", "p_plus", "p_fold"])
         primary = f"{cfg.DETECTION_LEVEL:g}"
         for r in summary["table"]:
             c = summary["conditions"][r["condition"]]
             iv = r["interval"] or {"a_plus": ["", ""], "a_fold": ["", ""]}
             decision = r.get("decision", {}).get(primary, {})
-            writer.writerow([r["condition"], c["family"], f"{c['delta_mean']:.6g}", r["detector"], r["n_splits"], f"{r['a_plus']:.4f}",
-                             *iv["a_plus"], f"{r['a_fold']:.4f}", *iv["a_fold"], r["a_plus_splits"][0], r["a_plus_splits"][2],
-                             r["identical"], r.get("degenerate", ""), decision.get("detected", ""), decision.get("how", ""),
+            writer.writerow([r["condition"], c["family"], f"{c['delta_mean']:.6g}", r["detector"], r["n_splits"],
+                             r.get("n_splits_defined", r["n_splits"]), f"{r['a_plus']:.4f}", *iv["a_plus"], f"{r['a_fold']:.4f}",
+                             *iv["a_fold"], r["a_plus_splits"][0], r["a_plus_splits"][2], r["identical"], r.get("degenerate", ""),
+                             decision.get("detected", ""), decision.get("how", ""), r.get("decision_family", {}).get("detected", ""),
                              decision.get("at_chance", ""), f"{r['p_plus']:.4g}", f"{r['p_fold']:.4g}"])
 
 
@@ -718,6 +814,9 @@ def _json_safe(value: object) -> object:
 
 
 def run(args: argparse.Namespace) -> int:
+    if args.store_precision and args.normalize != "l2":
+        # otherwise only the modified rows would be rounded and every detector would see the cast, not the edit
+        raise SystemExit("--store-precision needs --normalize l2 (it is the type the normalised vectors are stored in)")
     emb = np.load(args.embeddings).astype(np.float64)
     if args.normalize == "l2":
         emb = emb / np.linalg.norm(emb, axis=1, keepdims=True)
@@ -771,10 +870,13 @@ def run(args: argparse.Namespace) -> int:
         "scale": args.scale, "n_splits": n_splits, "n_bootstrap": n_bootstrap, "overrides": overrides,
         "max_fit": args.max_fit, "max_cal": args.max_cal, "max_test": args.max_test,
         "sizes": {k: float(np.mean([s["sizes"][k] for s in per_split])) for k in per_split[0]["sizes"]},
-        "detectors": agg["names"], "not_applicable": per_split[0]["not_applicable"],
+        "detectors": agg["names"], "partial_detectors": agg["partial_detectors"],
+        "not_applicable": {name: why for s in per_split for name, why in s["not_applicable"].items()
+                           if name not in agg["names"] and name not in agg["partial_detectors"]},
         "protect_splits": int(sum(s["protect"] for s in per_split)),
-        "pooled_sizes": [] if args.no_pooled else list(cfg.POOLED_SIZES),
-        "pooled_resampled": {str(k): bool(v) for k, v in per_split[0]["pooled_resampled"].items()},
+        "pooled_sizes": agg["pooled_sizes"],
+        "pooled_unsupported": [] if args.no_pooled else [size for size in cfg.POOLED_SIZES if size not in agg["pooled_sizes"]],
+        "pooled_requested": not args.no_pooled,
         "clean_facts": clean_facts(emb, precision),
         "config": cfg.as_dict(), "git": cfg.git_state(PROJECT_ROOT),
         "jobs": jobs, "seconds": seconds, "split_seconds_mean": float(np.mean([s["seconds"] for s in per_split])),

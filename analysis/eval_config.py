@@ -1,6 +1,6 @@
 # Copyright 2025-2026 Jascha Wanger / Tarnover, LLC
 # SPDX-License-Identifier: Apache-2.0
-"""Frozen configuration of the detector evaluation (protocol version 2).
+"""Frozen configuration of the detector evaluation (protocol version 3).
 
 Everything an analyst could otherwise tune after seeing results lives here
 as a plain constant: split fractions, seeds, bootstrap sizes, the
@@ -17,7 +17,7 @@ import math
 import subprocess
 from pathlib import Path
 
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 3
 
 # --- splits and resampling ---------------------------------------------------
 # fit / calibration / test, as fractions of the records, by whole documents

@@ -211,19 +211,22 @@ def test_residue_batches_are_disjoint_and_keep_documents_together():
     assert len(steg.residue_batches(np.arange(5), seed=0)) == 1 and steg.residue_batches(np.arange(1), seed=0) == []
 
 
-def test_make_cell_is_the_auc_of_the_scores_with_documents_as_the_bootstrap_unit():
+def test_make_cell_is_the_auc_over_pairs_of_different_documents_with_documents_as_the_bootstrap_unit():
     rng = np.random.default_rng(0)
     units = np.repeat(np.arange(20), 5)
     negative, positive = rng.normal(size=100), rng.normal(size=100) + 1.0
     weights = ek.unit_weights(units, 20, 50, np.random.default_rng(1))
-    cell = steg.make_cell(negative, positive, weights, weights, units, 20)
-    expected = roc_auc_score(np.r_[np.zeros(100), np.ones(100)], np.r_[negative, positive])
+    cell = steg.make_cell(negative, positive, weights, weights, units, units, 20, paired=True)
+    other = units[:, None] != units[None, :]  # [clean record, modified record]
+    wins = (positive[None, :] > negative[:, None]) + 0.5 * (positive[None, :] == negative[:, None])
+    expected = wins[other].mean()
     assert cell.a_plus == pytest.approx(expected) and cell.a_fold == cell.a_plus
     assert cell.rep_plus.shape == (50,) and np.array_equal(cell.rep_plus, cell.rep_fold)
     assert abs(cell.rep_plus.mean() - expected) < 0.05 and cell.rep_plus.std() > 0.0
     assert cell.perm_plus.shape == (20,) and cell.perm_plus.sum() == pytest.approx(expected - 0.5)
-    assert not cell.identical and steg.make_cell(negative, negative, weights, weights, units, 20).identical
-    unpaired = steg.make_cell(negative[:40], positive[40:], weights[:, :40], weights[:, 40:])
+    assert not cell.identical and steg.make_cell(negative, negative, weights, weights, units, units, 20, paired=True).identical
+    # records 0..39 and 40..99 share no document, so nothing is left out
+    unpaired = steg.make_cell(negative[:40], positive[40:], weights[:, :40], weights[:, 40:], units[:40], units[40:], 20)
     assert unpaired.perm_plus.size == 0 and not unpaired.identical
     assert unpaired.a_plus == pytest.approx(roc_auc_score(np.r_[np.zeros(40), np.ones(60)], np.r_[negative[:40], positive[40:]]))
 

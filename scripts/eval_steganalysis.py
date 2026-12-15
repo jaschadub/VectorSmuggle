@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2025-2026 Jascha Wanger / Tarnover, LLC
 # SPDX-License-Identifier: Apache-2.0
-"""Scheme-aware supervised steganalysis (protocol version 2).
+"""Scheme-aware supervised steganalysis (protocol version 3).
 
 Question: can an analyst who knows the embedding algorithm of a channel but
 not its key, and who holds labelled examples, tell clean vectors from
@@ -361,23 +361,33 @@ def make_classifier(kind: str, n_train: int, seed: int):
 
 
 def make_cell(negative: np.ndarray, positive: np.ndarray, weights_negative: np.ndarray, weights_positive: np.ndarray,
-              unit: np.ndarray | None = None, n_units: int = 0) -> ek.Cell:
+              unit_negative: np.ndarray, unit_positive: np.ndarray, n_units: int, paired: bool = False) -> ek.Cell:
     """Held-out scores of one classifier in one split as a protocol cell.
 
-    ``weights_*`` hold the bootstrap multiplicity of every scored record
-    (whole documents are resampled). A classifier's score has a declared
-    direction, so the folded statistic of the protocol is not used: both
-    slots of the cell hold ``A+`` and ``evalkit.decide`` then reads "lower
-    bound above the level" or "upper bound below one minus the level" (the
-    scores are informative with the order inverted). ``unit`` is given for
-    paired scores (``positive[i]`` is the modified version of
-    ``negative[i]``) and adds the terms of the sign-flip permutation test.
+    ``A+`` is taken over pairs of records from different units
+    (``evalkit.auc_cross``; ``unit_*`` number the unit of every scored
+    record): a modified record is never compared with its own clean
+    version or with clean records of its own document. ``weights_*`` hold
+    the bootstrap multiplicity of every scored record (whole documents are
+    resampled). A classifier's score has a declared direction, so the
+    folded statistic of the protocol is not used: both slots of the cell
+    hold ``A+`` and ``evalkit.decide`` then reads "lower bound above the
+    level" or "upper bound below one minus the level" (the scores are
+    informative with the order inverted). ``paired`` says that
+    ``positive[i]`` is the modified version of ``negative[i]`` and adds
+    the terms of the sign-flip permutation test.
     """
-    a = ek.auc_plus(negative, positive)
-    rep = ek.weighted_auc(np.r_[negative, positive], np.concatenate([weights_negative, weights_positive], axis=1), negative.size)
-    perm = ek.paired_rank_contributions(negative, positive, unit, n_units) if unit is not None else np.zeros(0)
+    pairs = ek.unit_pairs(unit_negative, unit_positive, n_units)
+    # how often every unit was drawn in every replicate, read off its records on either side
+    counts = np.zeros((weights_negative.shape[0], n_units))
+    counts[:, unit_negative] = weights_negative
+    counts[:, unit_positive] = weights_positive
+    a = ek.auc_cross(negative, positive, pairs)
+    rep = ek.auc_cross_replicates(np.r_[negative, positive], np.concatenate([weights_negative, weights_positive], axis=1),
+                                  negative.size, pairs, counts)
+    perm = ek.paired_rank_contributions(negative, positive, unit_negative, n_units, pairs) if paired else np.zeros(0)
     return ek.Cell(a_plus=a, a_fold=a, rep_plus=rep, rep_fold=rep, perm_plus=perm, perm_fold=perm,
-                   identical=bool(unit is not None and np.array_equal(negative, positive)))
+                   identical=bool(paired and np.array_equal(negative, positive)))
 
 
 @dataclass
@@ -441,7 +451,7 @@ def evaluate(sp: SplitData, train_modified: np.ndarray, test_modified: dict[str,
         for key, modified in test_mods.items():
             positive = model.decision_function(modified[test_pos])
             cells[(kind, key)] = make_cell(negative, positive, sp.weights[:, test_neg], sp.weights[:, test_pos],
-                                           sp.test_unit if labels is None else None, sp.n_test_units)
+                                           sp.test_unit[test_neg], sp.test_unit[test_pos], sp.n_test_units, paired=labels is None)
     sizes = {"train": [int(train_neg.size), int(train_pos.size)], "test": [int(test_neg.size), int(test_pos.size)],
              "not_converged": not_converged}
     return cells, sizes
@@ -472,7 +482,7 @@ def residue_test(clean: np.ndarray, modified: np.ndarray, spacing: float, batche
             for x in (clean, modified)]
     count = len(batches)
     weights = ek.unit_weights(np.arange(count), count, n_bootstrap, np.random.default_rng([seed, SEED_RESIDUE, 1]))
-    return make_cell(-stat[0], -stat[1], weights, weights, np.arange(count), count), stat[0], stat[1]
+    return make_cell(-stat[0], -stat[1], weights, weights, np.arange(count), np.arange(count), count, paired=True), stat[0], stat[1]
 
 
 # --- one split -------------------------------------------------------------------------

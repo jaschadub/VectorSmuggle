@@ -1,6 +1,6 @@
 # Copyright 2025-2026 Jascha Wanger / Tarnover, LLC
 # SPDX-License-Identifier: Apache-2.0
-"""Tests for the evaluation protocol (version 2) and its driver."""
+"""Tests for the evaluation protocol (version 3) and its driver."""
 
 from __future__ import annotations
 
@@ -204,6 +204,100 @@ def test_rank_contributions_sum_to_the_statistic_and_give_a_permutation_test():
     assert ek.permutation_p_value(terms, flips) < 0.005
 
 
+def _brute_cross(clean, modified, unit_clean, unit_modified, mult=None):
+    """A+ over pairs of different units by enumeration; ``mult[u]`` repeats every record of unit ``u``."""
+    wins = (modified[None, :] > clean[:, None]) + 0.5 * (modified[None, :] == clean[:, None])
+    weight = (unit_clean[:, None] != unit_modified[None, :]).astype(float)
+    if mult is not None:
+        weight = weight * mult[unit_clean][:, None] * mult[unit_modified][None, :]
+    return float((wins * weight).sum() / weight.sum()) if weight.sum() > 0 else math.nan
+
+
+def test_auc_cross_leaves_out_pairs_inside_a_unit_and_matches_enumeration():
+    rng = np.random.default_rng(12)
+    unit = np.repeat(np.arange(12), [1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 5, 6])
+    n = unit.size
+    centre = np.repeat(rng.normal(size=12), np.bincount(unit))
+    clean = np.round(centre + 0.3 * rng.normal(size=n), 1)  # rounded: ties between and inside units
+    modified = np.round(clean + 0.2 + 0.3 * rng.normal(size=n), 1)
+    pairs = ek.unit_pairs(unit, unit, 12)
+    assert pairs.clean.size == np.sum(np.bincount(unit) ** 2) and np.array_equal(unit[pairs.clean], unit[pairs.modified])
+    sums = ek.same_unit_sums(clean, modified, pairs)
+    for u in range(12):
+        c, m = clean[unit == u][:, None], modified[unit == u][None, :]
+        assert sums[u] == pytest.approx(((m > c) + 0.5 * (m == c)).sum())
+    cross = ek.auc_cross(clean, modified, pairs)
+    assert cross == pytest.approx(_brute_cross(clean, modified, unit, unit))
+    # documents differ in the score, so pairs inside a document are easier: counting them moves the statistic away from 1/2
+    assert cross < ek.auc_plus(clean, modified)
+    # replicates: a unit drawn c times is c copies of its records, and all pairs among those copies stay out
+    counts = rng.multinomial(12, np.full(12, 1 / 12), size=40).astype(float)
+    weights = counts[:, unit]
+    rep = ek.auc_cross_replicates(np.r_[clean, modified], np.c_[weights, weights], n, pairs, counts)
+    expected = [_brute_cross(clean, modified, unit, unit, mult=row) for row in counts]
+    assert np.allclose(rep, expected, equal_nan=True)
+    # one row of values per replicate (the folded statistic) gives the same when the rows are equal
+    rows = np.tile(np.r_[clean, modified], (40, 1))
+    assert np.allclose(ek.auc_cross_replicates(rows, np.c_[weights, weights], n, pairs, counts), expected, equal_nan=True)
+    assert np.allclose(ek.same_unit_sums(rows[:, :n], rows[:, n:], pairs, max_cells=50), np.tile(sums, (40, 1)))
+    # a replicate that draws one unit only has no pair of different units
+    alone = np.zeros((1, 12))
+    alone[0, 5] = 12.0
+    assert np.isnan(ek.auc_cross_replicates(np.r_[clean, modified], np.c_[alone[:, unit], alone[:, unit]], n, pairs, alone)[0])
+    # different records on the two sides: only records that share a unit are left out
+    left, right = np.arange(n) % 2 == 0, np.arange(n) % 2 == 1
+    apart = ek.unit_pairs(unit[left], unit[right], 12)
+    assert ek.auc_cross(clean[left], modified[right], apart) == pytest.approx(
+        _brute_cross(clean[left], modified[right], unit[left], unit[right]))
+    # single-record units: exactly the n self pairs go
+    single = ek.unit_pairs(np.arange(n), np.arange(n), n)
+    assert single.clean.size == n and ek.auc_cross(clean, clean + 1e-9, single) == pytest.approx(
+        _brute_cross(clean, clean + 1e-9, np.arange(n), np.arange(n)))
+
+
+def test_cross_unit_rank_contributions_sum_to_the_statistic_and_flip_with_the_unit():
+    rng = np.random.default_rng(13)
+    unit = np.repeat(np.arange(10), [3, 1, 4, 2, 5, 3, 1, 4, 2, 5])
+    n = unit.size
+    clean = np.round(np.repeat(rng.normal(size=10), np.bincount(unit)) + 0.4 * rng.normal(size=n), 1)
+    modified = np.round(clean + 0.3 + 0.4 * rng.normal(size=n), 1)
+    pairs = ek.unit_pairs(unit, unit, 10)
+    terms = ek.paired_rank_contributions(clean, modified, unit, 10, pairs)
+    assert terms.sum() == pytest.approx(ek.auc_cross(clean, modified, pairs) - 0.5)
+    # swapping the two versions of the records of some units flips exactly their terms
+    for _ in range(20):
+        sign = rng.choice([-1.0, 1.0], size=10)
+        swap = sign[unit] < 0
+        a, b = np.where(swap, modified, clean), np.where(swap, clean, modified)
+        assert ek.auc_cross(a, b, pairs) - 0.5 == pytest.approx(float(sign @ terms))
+    # a change with no effect across vectors: all pairs counted, the n self pairs alone give A+ = 1/2 + 1/(2n) and the
+    # smallest p-value there is; over pairs of different records the statistic is 1/2 and the test does not reject
+    records = np.arange(n)
+    self_pairs = ek.unit_pairs(records, records, n)
+    spread = rng.normal(size=n)
+    nudged = spread + 1e-9
+    flips = rng.choice([-1.0, 1.0], size=(2000, n))
+    assert ek.auc_plus(spread, nudged) == pytest.approx(0.5 + 1 / (2 * n))
+    assert ek.permutation_p_value(ek.paired_rank_contributions(spread, nudged, records, n), flips) < 0.001
+    assert ek.auc_cross(spread, nudged, self_pairs) == pytest.approx(0.5)
+    assert ek.permutation_p_value(ek.paired_rank_contributions(spread, nudged, records, n, self_pairs), flips) == 1.0
+
+
+def test_folded_scores_mirrored_around_the_middle_tie_exactly():
+    rng = np.random.default_rng(14)
+    for n_cal in (14, 60, 281):
+        cal = np.sort(rng.normal(size=n_cal))
+        gaps = (cal[:-1] + cal[1:]) / 2.0  # one value in every gap of the calibration scores
+        folded = ek.pit_fold(gaps, cal)
+        assert np.array_equal(folded, folded[::-1])  # gap k from the bottom and gap k from the top
+        # every calibration score keeps some weight, so no value is outside the weighted range
+        weights = 1.0 + rng.integers(0, 3, size=(5, n_cal))
+        rows = ek._pit_rows(gaps, cal, weights)
+        total = weights.sum(axis=1, keepdims=True)
+        below = np.cumsum(weights, axis=1)[:, :-1]
+        assert np.array_equal(rows, np.abs(2 * below - total) / (2 * total))
+
+
 def test_zero_event_bound_and_clopper_pearson():
     assert ek.zero_event_bound(41) == pytest.approx(0.0705, abs=1e-3)
     assert ek.zero_event_bound(0) == 1.0
@@ -227,12 +321,13 @@ def test_pooled_tests_match_scipy_on_every_batch(kind):
     else:
         cal, x = np.zeros(300), np.r_[np.zeros(180), rng.integers(1, 9, 20)].astype(float)
     batches = ek.PooledBatches(200, sizes=(20, 150, 900), n_batches=12, seed=1)
-    assert batches.resampled == {20: False, 150: False, 900: True}
+    # a batch never repeats a record, so a size above the number of records is not run
+    assert batches.unsupported == [900] and sorted(batches.membership) == [20, 150]
     p = batches.p_values(cal, x)
-    for size in (20, 150, 900):
+    assert sorted(p) == [20, 150] and sorted(batches.rates(cal, x)) == [20, 150]
+    for size in (20, 150):
         assert np.all(batches.membership[size].sum(axis=1) == size)
-        if size <= 200:
-            assert batches.membership[size].max() == 1.0
+        assert batches.membership[size].max() == 1.0
         for row in range(12):
             batch = np.repeat(x, batches.membership[size][row].astype(int))
             reference = stats.mannwhitneyu(batch, cal, alternative="two-sided", method="asymptotic").pvalue
@@ -331,7 +426,13 @@ def test_fit_split_draws_one_plan_per_split_and_bounds_sizes():
     assert set(fitted.cal_scores) == set(fitted.clean_test_scores) == {"knn1", "norm", "grid"}
     # the units of the test fold are documents, numbered as in the corpus
     assert np.array_equal(fitted.test_unit_ids[fitted.test_unit], groups[fitted.split.test])
-    assert fitted.pooled.resampled == {10: False, 100: True}
+    assert fitted.pooled.unsupported == [100] and list(fitted.pooled.membership) == [10]
+    # each test record with the records of its own document, and how often each document was drawn
+    pairs = fitted.test_pairs
+    assert np.array_equal(fitted.test_unit[pairs.clean], fitted.test_unit[pairs.modified])
+    assert pairs.counts.sum() == np.sum(np.bincount(fitted.test_unit) ** 2) == pairs.clean.size
+    assert fitted.test_unit_counts.shape == (25, fitted.n_test_units)
+    assert np.array_equal(fitted.test_unit_counts[:, fitted.test_unit], fitted.test_weights)
     chunky = ek.fit_split(x, groups, seed=1, make_units=quick_units, split_mode="chunk", n_bootstrap=5, pooled_sizes=())
     assert chunky.pooled is None and chunky.n_test_units == chunky.split.test.size
     assert set(groups[chunky.split.fit]) & set(groups[chunky.split.test])
@@ -416,6 +517,16 @@ def test_decision_rules_use_bounds_not_point_estimates():
     chance = ek.decide(tight(0.51), tight(0.49))
     assert chance["at_chance"] and not chance["detected"]
     assert not ek.decide(tight(0.51), tight(0.56))["at_chance"]
+    # bounds are outer order statistics: the interval contains the interpolated quantiles
+    sample = rng.normal(size=1000)
+    lo, hi = ek.interval(sample)
+    assert lo <= np.quantile(sample, 0.025) and hi >= np.quantile(sample, 0.975) and lo in sample and hi in sample
+    assert ek.interval(np.array([np.nan, 0.4, 0.6, np.nan])) == (0.4, 0.6) and all(map(math.isnan, ek.interval(np.full(5, np.nan))))
+    empty = ek.decide(np.full(10, np.nan), np.full(10, np.nan))
+    assert not empty["detected"] and not empty["at_chance"]
+    # a folded statistic far below 1/2 is not a way to detect: the cell stays undecided
+    low_fold = ek.decide(tight(0.5), tight(0.1))
+    assert not low_fold["detected"] and not low_fold["at_chance"]
     # correcting for a family of detectors moves the bound outwards
     borderline = 0.78 + 0.012 * rng.normal(size=4000)
     assert ek.decide(borderline, tight(0.5))["detected"] and not ek.decide(borderline, tight(0.5), family=200)["detected"]
@@ -434,6 +545,48 @@ def test_crossing_and_chains():
     assert ek.chain_from_top(deltas, [True, True, True, False]) is None
     assert ek.chain_from_bottom(deltas, [True, True, False, True]) == 1e-2
     assert ek.chain_from_bottom(deltas, [False, True, True, True]) is None
+    # a statistic that may leave 1/2 downwards: the falling curve is found where it goes below 1 - level for good
+    value, falling = ek.crossing_either(deltas, [[0.5, 0.4, 0.1, 0.0], [0.5, 0.6, 0.9, 1.0], [0.5, 0.5, 0.5, 0.4]], 0.75)
+    assert value[0] == pytest.approx(10 ** -1.5) and falling[0] and np.isinf(ek.crossing(deltas, [0.5, 0.4, 0.1, 0.0], 0.75)[0])
+    assert value[1] == pytest.approx(10 ** -1.5) and not falling[1] and np.isinf(value[2]) and not falling[2]
+
+
+def test_aggregate_keeps_what_every_split_has(tmp_path):
+    driver = load_driver()
+    names, partial = driver.common_names([{"names": ["knn1", "minor1", "norm"]}, {"names": ["knn1", "norm"]},
+                                          {"names": ["knn1", "norm", "minor1"]}])
+    assert names == ["knn1", "norm"] and partial == {"minor1": 2}
+    assert driver._mean_rates([{100: {"mw": 0.2, "ks": 0.4}, 1000: {"mw": 1.0, "ks": 1.0}}, {100: {"mw": 0.4, "ks": 0.0}}]) == {
+        "100": {"mw": pytest.approx(0.3), "ks": pytest.approx(0.2)}}
+    assert driver._mean_rates([]) == {} and driver._mean_rates([{}, {}]) == {}
+
+    def split(seed, detectors, levels):
+        cell = lambda: ek.Cell(a_plus=0.6, a_fold=0.55, rep_plus=np.full(5, 0.6), rep_fold=np.full(5, 0.55), perm_plus=np.zeros(2),  # noqa: E731
+                               perm_fold=np.zeros(2),
+                               fixed_fpr={a: {side: {"fpr": 0.05, "tpr": 0.2, "rep_fpr": np.full(5, 0.05), "rep_tpr": np.full(5, 0.2)}
+                                              for side in ("one", "two")} for a in levels})
+        return {"seed": seed, "names": detectors, "sizes": {"test_units": 2}, "test_unit_ids": np.array([0, 1]),
+                "pooled_sizes": [100] if seed else [100, 1000],
+                "conditions": [{"name": "c", "info": {"family": "qim"},
+                                "stats": {"delta_mean": 0.01, "cos_mean": 1.0, "on_native_grid": 1.0}}],
+                "cells": {"c": {d: cell() for d in detectors}},
+                "null": {d: {"a_plus": 0.5, "rep_plus": np.full(5, 0.5), "pooled": {}} for d in detectors}}
+
+    # the first split supports a level and a detector that the second does not: neither a KeyError nor a silent average
+    agg = driver.aggregate([split(0, ["knn1", "minor1"], ["0.05"]), split(1, ["knn1"], [])], n_units=4, seed=0)
+    assert agg["names"] == ["knn1"] and agg["partial_detectors"] == {"minor1": 1} and agg["pooled_sizes"] == [100]
+    (row,) = agg["table"]
+    assert row["fixed_fpr"] == {} and row["fixed_fpr_partial"] == {"0.05": 1}
+    agg = driver.aggregate([split(1, ["knn1"], []), split(0, ["knn1", "minor1"], ["0.05"])], n_units=4, seed=0)
+    assert agg["names"] == ["knn1"] and agg["table"][0]["fixed_fpr_partial"] == {"0.05": 1}
+    agg = driver.aggregate([split(0, ["knn1"], ["0.05"]), split(2, ["knn1"], ["0.05"])], n_units=4, seed=0)
+    assert set(agg["table"][0]["fixed_fpr"]) == {"0.05"} and agg["table"][0]["fixed_fpr_partial"] == {}
+
+
+def test_driver_rejects_a_storage_type_without_normalisation(tmp_path):
+    driver = load_driver()
+    with pytest.raises(SystemExit, match="--normalize l2"):
+        driver.main(["--label", "x", "--embeddings", str(tmp_path / "missing.npy"), "--store-precision", "f16"])
 
 
 def _cells(a_plus: float, spread: float, n: int = 4, replicates: int = 50, identical: bool = False, seed: int = 0):
@@ -460,8 +613,17 @@ def test_summary_pools_replicates_and_flags_degenerate_and_identical_cells():
     assert set(row["decision"]) == {"0.75", "0.6", "0.9"} and not row["decision"]["0.9"]["detected"]
     perfect = ek.summarise_cells(_cells(1.0, 0.0), n_units=200, n_test_units=60)
     assert perfect["degenerate"] and perfect["new_unit_bound"] == pytest.approx(ek.zero_event_bound(60))
+    assert perfect["degenerate_fold"] and perfect["n_splits_defined"] == perfect["n_splits"]
     unchanged = ek.summarise_cells(_cells(0.5, 0.0, identical=True), n_units=200, n_test_units=60)
     assert unchanged["identical"] and not unchanged["degenerate"] and unchanged["decision"]["0.75"]["at_chance"]
+    # a split whose test fold is a single unit has no pair of different units: it is left out and counted
+    cells = _cells(0.9, 0.02)
+    cells[0].a_plus = cells[0].a_fold = math.nan
+    cells[0].rep_plus = cells[0].rep_fold = np.full_like(cells[0].rep_plus, np.nan)
+    partial = ek.summarise_cells(cells, n_units=200, n_test_units=60)
+    assert partial["n_splits_defined"] == partial["n_splits"] - 1 and 0.85 < partial["a_plus"] < 0.95
+    none = ek.summarise_cells([cells[0]], n_units=200, n_test_units=60)
+    assert math.isnan(none["a_plus"]) and none["interval"] is None and none["n_splits_defined"] == 0
 
 
 def test_pooled_split_and_document_interval_covers_a_known_auc():
@@ -531,14 +693,28 @@ def test_driver_reports_the_division_detector_as_not_applicable_instead_of_runni
 def test_driver_formats_censored_displacements_and_cells():
     driver = load_driver()
     assert driver._fmt_delta(None) == "—"
-    assert driver._fmt_delta(0.0) == "<1e-04" and driver._fmt_delta(math.inf, top=0.056) == ">0.056"
+    assert driver._fmt_delta(0.0, bottom=1e-4) == "<0.0001" and driver._fmt_delta(0.0) == "<min"
+    assert driver._fmt_delta(math.inf, top=0.056) == ">0.056"
     assert driver._fmt_delta(0.031, 0.02, math.inf, top=1.0) == "0.031 [0.02, >1]"
+    assert driver._fmt_delta(0.2, falling=True) == "0.2↓" and driver._fmt_delta(math.inf, top=1.0, falling=True) == ">1"
+    entry = {"delta_max_reached": 1.0, "delta_min_reached": 2e-4}
+    assert driver._fmt_hat({"value": 0.0, "falling": False, "interval": [0.0, 0.01]}, entry) == "<0.0002 [<0.0002, 0.01]"
+    assert driver._fmt_hat({"value": 0.3, "falling": True}, entry, with_interval=False) == "0.3↓" and driver._fmt_hat(None, entry) == "n/a"
     assert driver._cell(None, "a_plus") == "n/a"
     row = {"identical": False, "a_plus": 0.62, "a_plus_splits": [0.4, 0.6, 0.8], "interval": None}
     assert driver._cell(row, "a_plus") == "0.62 (0.40–0.80)"
     row = {"identical": False, "a_plus": 1.0, "a_fold": 0.9, "interval": {"a_plus": [1.0, 1.0], "a_fold": [0.8, 0.95]}, "degenerate": True}
     assert driver._cell(row, "a_plus") == "1.00†" and driver._cell(row, "a_fold") == "0.90 [0.80, 0.95]"
+    row = {"identical": False, "a_plus": 0.5, "a_fold": 1.0, "interval": {"a_plus": [0.5, 0.5], "a_fold": [1.0, 1.0]},
+           "degenerate": False, "degenerate_fold": True}
+    assert driver._cell(row, "a_fold") == "1.00†" and driver._cell(row, "a_plus") == "0.50 [0.50, 0.50]"
+    # bounds that would print like the estimate get the decimals it takes to tell them apart
+    row = {"identical": False, "a_plus": 0.9996, "a_fold": 0.5004, "interval": {"a_plus": [0.998, 1.0], "a_fold": [0.4999, 0.5012]}}
+    assert driver._cell(row, "a_plus") == "1.000 [0.998, 1.000]" and driver._cell(row, "a_fold") == "0.500 [0.500, 0.501]"
+    assert driver._cell({"identical": False, "a_plus": math.nan, "interval": None}, "a_plus") == "n/a"
     assert driver._cell({"identical": True}, "a_plus") == "="
+    assert driver._rate_pair({"100": {"mw": 0.0125, "ks": 0.5}}, "100", digits=3) == "0.013 / 0.500"
+    assert driver._rate_pair({"100": {"mw": 0.0125, "ks": 0.5}}, "1000") == "—"
     assert driver._json_safe({"a": [math.inf, -math.inf, math.nan, 1.5]}) == {"a": ["inf", "-inf", None, 1.5]}
 
 
@@ -563,20 +739,26 @@ def test_driver_runs_end_to_end_on_a_small_corpus(tmp_path, monkeypatch):
     assert summary["config"]["SPLIT_FRACTIONS"] == [0.5, 0.2, 0.3] and "commit" in summary["git"]
     assert "minor1" in summary["detectors"] and "division" in summary["not_applicable"]
     rows = {(r["condition"], r["detector"]): r for r in summary["table"]}
-    assert rows[("gaussian delta=1", "knn1")]["a_plus"] > 0.9
+    assert rows[("gaussian delta=1", "knn1")]["a_plus"] > 0.8
     lo, hi = rows[("gaussian delta=0.001", "knn1")]["interval"]["a_plus"]
     assert lo < 0.5 < hi
     assert 0.0 <= rows[("gaussian delta=0.001", "knn1")]["p_plus"] <= 1.0
     res = summary["resolution"]["gaussian"]["detectors"]["knn1"]
     assert 1e-3 < res["delta_hat_a_plus_0.75"]["value"] < 1.0
     assert summary["resolution"]["scaling"]["detectors"]["norm"]["delta_hat_a_fold_0.75"]["value"] < 1.0
+    assert "falling" in res["delta_hat_a_plus_0.75"]
+    assert summary["resolution"]["gaussian"]["delta_min_reached"] == pytest.approx(1e-3, rel=0.2)
     channels = [name for name, c in summary["conditions"].items() if c["family"] in driver.CHANNEL_FAMILIES]
     assert summary["protect_splits"] == 2 and any(name.endswith("protect") for name in channels)
     assert channels and all(name in summary["verdicts"] for name in channels)
     low_bit = next(name for name in channels if name.startswith("low-bit"))
     assert summary["conditions"][low_bit]["bit_errors"] == 0 and summary["conditions"][low_bit]["bits_tested"] > 0
-    assert rows[(low_bit, "knn1")]["pooled"]["200"]["mw"] <= 1.0
+    # 200 is more than a test fold holds: not run, and reported as such
+    assert summary["pooled_sizes"] == [10] and summary["pooled_unsupported"] == [200]
+    assert set(rows[(low_bit, "knn1")]["pooled"]) == {"10"} and rows[(low_bit, "knn1")]["pooled"]["10"]["mw"] <= 1.0
     assert summary["null"]["knn1"]["pooled"]["10"]["mw"] <= 0.2
+    assert summary["partial_detectors"] == {} and summary["protocol_version"] == 3
+    assert all(r["n_splits_defined"] == r["n_splits"] for r in summary["table"])
     assert summary["storage"] == "f32" and summary["conditions"]["gaussian delta=0.001"]["on_native_grid"] == 1.0
     assert rows[("gaussian delta=1", "grid")]["identical"]
     report = (out / "report.md").read_text()
@@ -584,4 +766,7 @@ def test_driver_runs_end_to_end_on_a_small_corpus(tmp_path, monkeypatch):
                     "## 5. Pooled detection", "## 6. Null controls"):
         assert heading in report
     assert "capacity" not in report.lower() and "undetectable" not in report.lower()
+    assert "**N = 200**: not run" in report and "of another document" in report and "[1.00, 1.00]" not in report
+    header = (out / "cells.csv").read_text().splitlines()[0]
+    assert "detected_single" in header and "detected_family" in header
     assert (out / "cells.csv").read_text().count("\n") == len(summary["table"]) + 1

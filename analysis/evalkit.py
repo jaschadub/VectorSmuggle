@@ -1,6 +1,6 @@
 # Copyright 2025-2026 Jascha Wanger / Tarnover, LLC
 # SPDX-License-Identifier: Apache-2.0
-"""Shared protocol for the detector evaluation (version 2).
+"""Shared protocol for the detector evaluation (version 3).
 
 Every experiment asks the same question: *given detectors fitted on clean
 vectors, how well do they separate clean test vectors from modified
@@ -156,19 +156,121 @@ def weighted_auc(values: np.ndarray, weights: np.ndarray, n_clean: int) -> np.nd
     return np.divide(numerator, denominator, out=np.full(numerator.shape, np.nan), where=denominator > 0)
 
 
+@dataclass
+class UnitPairs:
+    """The (clean, modified) pairs of records that belong to the same unit (document), sorted by unit."""
+
+    clean: np.ndarray  # position of the pair's record on the clean side
+    modified: np.ndarray  # position of its record on the modified side
+    starts: np.ndarray  # first pair of every unit that has pairs
+    units: np.ndarray  # the unit of each such run of pairs
+    counts: np.ndarray  # number of pairs per unit, length n_units
+
+
+def unit_pairs(unit_clean: np.ndarray, unit_modified: np.ndarray, n_units: int) -> UnitPairs:
+    """Every pair of a clean and a modified record of one unit.
+
+    ``unit_clean[i]`` and ``unit_modified[j]`` are unit numbers in
+    ``0 .. n_units - 1``. When both sides hold the same records this is each
+    record with its own modified version and with the modified versions of
+    the other records of its document.
+    """
+    unit_clean = np.asarray(unit_clean, dtype=np.int64)
+    unit_modified = np.asarray(unit_modified, dtype=np.int64)
+    order_c, order_m = np.argsort(unit_clean, kind="stable"), np.argsort(unit_modified, kind="stable")
+    count_c, count_m = np.bincount(unit_clean, minlength=n_units), np.bincount(unit_modified, minlength=n_units)
+    start_c, start_m = np.cumsum(count_c) - count_c, np.cumsum(count_m) - count_m
+    counts = count_c * count_m
+    units = np.flatnonzero(counts)
+    clean, modified = [], []
+    for u in units:
+        c = order_c[start_c[u] : start_c[u] + count_c[u]]
+        m = order_m[start_m[u] : start_m[u] + count_m[u]]
+        clean.append(np.repeat(c, m.size))
+        modified.append(np.tile(m, c.size))
+    empty = np.zeros(0, dtype=np.int64)
+    run = counts[units]
+    return UnitPairs(clean=np.concatenate(clean) if clean else empty, modified=np.concatenate(modified) if modified else empty,
+                     starts=(np.cumsum(run) - run).astype(np.int64), units=units, counts=counts.astype(np.float64))
+
+
+def same_unit_sums(clean: np.ndarray, modified: np.ndarray, pairs: UnitPairs, max_cells: int = 4_000_000) -> np.ndarray:
+    """Per unit, the sum over its pairs of ``1[modified > clean] + 1/2 1[modified = clean]``.
+
+    The values are one vector per side (result of length ``n_units``) or one
+    row per weighting on each side (result ``(rows, n_units)``).
+    """
+    clean = np.asarray(clean, dtype=np.float64)
+    modified = np.asarray(modified, dtype=np.float64)
+    out = np.zeros(clean.shape[:-1] + (pairs.counts.size,))
+    if pairs.clean.size == 0:
+        return out
+    if clean.ndim == 1:
+        c, m = clean[pairs.clean], modified[pairs.modified]
+        out[pairs.units] = np.add.reduceat((m > c) + 0.5 * (m == c), pairs.starts)
+        return out
+    step = max(1, max_cells // pairs.clean.size)
+    for lo in range(0, clean.shape[0], step):
+        c, m = clean[lo : lo + step][:, pairs.clean], modified[lo : lo + step][:, pairs.modified]
+        out[lo : lo + step][:, pairs.units] = np.add.reduceat((m > c) + 0.5 * (m == c), pairs.starts, axis=1)
+    return out
+
+
+def cross_unit_auc(a_all: np.ndarray | float, total: np.ndarray | float, within: np.ndarray | float,
+                   within_count: np.ndarray | float) -> np.ndarray:
+    """``A_plus`` over the pairs whose two records belong to different units.
+
+    ``a_all`` is the statistic over all ``total`` (weighted) pairs,
+    ``within`` the (weighted) sum of ``same_unit_sums`` and ``within_count``
+    the (weighted) number of same-unit pairs. NaN when every pair is inside
+    one unit.
+    """
+    numerator = np.asarray(total, dtype=np.float64) * a_all - within
+    denominator = np.asarray(total - within_count, dtype=np.float64)
+    return np.divide(numerator, denominator, out=np.full(np.shape(numerator), np.nan), where=denominator > 0)
+
+
+def auc_cross(clean: np.ndarray, modified: np.ndarray, pairs: UnitPairs) -> float:
+    """``auc_plus`` over the pairs of records from different units (the detector never sees a clean chunk of a new document)."""
+    clean = np.asarray(clean, dtype=np.float64).reshape(-1)
+    modified = np.asarray(modified, dtype=np.float64).reshape(-1)
+    within = same_unit_sums(clean, modified, pairs).sum()
+    return float(cross_unit_auc(auc_plus(clean, modified), clean.size * modified.size, within, pairs.counts.sum()))
+
+
+def auc_cross_replicates(values: np.ndarray, weights: np.ndarray, n_clean: int, pairs: UnitPairs,
+                         unit_counts: np.ndarray) -> np.ndarray:
+    """``auc_cross`` in every bootstrap replicate.
+
+    ``values`` and ``weights`` are as in ``weighted_auc`` (the weight of a
+    record is how often its unit was drawn); ``unit_counts`` holds those
+    multiplicities per unit, ``(replicates, n_units)``. A unit drawn ``c``
+    times contributes ``c * c`` copies of each of its same-unit pairs, and
+    all of them are left out.
+    """
+    weights = np.atleast_2d(np.asarray(weights, dtype=np.float64))
+    values = np.asarray(values, dtype=np.float64)
+    squared = np.asarray(unit_counts, dtype=np.float64) ** 2
+    sums = same_unit_sums(values[..., :n_clean], values[..., n_clean:], pairs)
+    within = np.sum(squared * sums, axis=1) if sums.ndim == 2 else squared @ sums
+    total = weights[:, :n_clean].sum(axis=1) * weights[:, n_clean:].sum(axis=1)
+    return cross_unit_auc(weighted_auc(values, weights, n_clean), total, within, squared @ pairs.counts)
+
+
 def _pit_rows(values: np.ndarray, cal_sorted: np.ndarray, cal_weights: np.ndarray) -> np.ndarray:
     """``pit_fold`` of ``values`` under each row of weights on the sorted calibration scores, shape ``(rows, n)``."""
     lo = np.searchsorted(cal_sorted, values, side="left")
     hi = np.searchsorted(cal_sorted, values, side="right")
     cum = np.concatenate([np.zeros((cal_weights.shape[0], 1)), np.cumsum(cal_weights, axis=1)], axis=1)
-    f = 0.5 * (cum[:, lo] + cum[:, hi]) / cum[:, -1:]
+    # |F - 1/2| from integer counts, so that scores mirrored around the middle tie exactly
+    folded = np.abs(cum[:, lo] + cum[:, hi] - cum[:, -1:]) / (2.0 * cum[:, -1:])
     positive = cal_weights > 0
     first = positive.argmax(axis=1)
     last = cal_sorted.size - 1 - positive[:, ::-1].argmax(axis=1)
     span = float(cal_sorted[-1] - cal_sorted[0])
     scale = span if span > 0.0 else 1.0
     beyond = np.maximum(values[None, :] - cal_sorted[last][:, None], cal_sorted[first][:, None] - values[None, :])
-    return np.abs(f - 0.5) + np.maximum(beyond, 0.0) / scale
+    return folded + np.maximum(beyond, 0.0) / scale
 
 
 def conformal_thresholds(cal_sorted: np.ndarray, cal_weights: np.ndarray, alpha: float, upper: bool = True) -> np.ndarray:
@@ -194,18 +296,29 @@ def unit_weights(unit_index: np.ndarray, n_units: int, n_bootstrap: int, rng: np
     return counts[:, unit_index].astype(np.float64)
 
 
-def paired_rank_contributions(clean: np.ndarray, modified: np.ndarray, unit_index: np.ndarray, n_units: int) -> np.ndarray:
+def paired_rank_contributions(clean: np.ndarray, modified: np.ndarray, unit_index: np.ndarray, n_units: int,
+                              pairs: UnitPairs | None = None) -> np.ndarray:
     """Each unit's contribution to ``A_plus - 1/2`` of paired scores.
 
     With ``r`` the mid-ranks in the pooled sample of both versions,
-    ``A_plus - 1/2 = sum_i (r(modified_i) - r(clean_i)) / (2 n^2)``. Swapping
-    the two versions of a record flips the sign of its term and leaves the
-    pooled ranks alone, so a sign-flip permutation test needs only these
-    per-unit sums (``permutation_p_value``).
+    ``A_plus - 1/2 = sum_i (r(modified_i) - r(clean_i)) / (2 n^2)`` over all
+    pairs. Swapping the two versions of the records of a unit flips the sign
+    of its term and leaves the pooled ranks alone, so a sign-flip
+    permutation test needs only these per-unit sums
+    (``permutation_p_value``). With ``pairs`` the terms are those of
+    ``auc_cross``: the comparisons inside a unit, whose sum ``S_u`` over its
+    ``m_u`` pairs also changes sign around ``m_u / 2`` under the swap, are
+    taken out, and the terms add up to ``auc_cross - 1/2``.
     """
     n = clean.size
     ranks = stats.rankdata(np.r_[clean, modified])
-    return np.bincount(unit_index, weights=ranks[n:] - ranks[:n], minlength=n_units) / (2.0 * n * n)
+    half = np.bincount(unit_index, weights=ranks[n:] - ranks[:n], minlength=n_units) / 2.0
+    if pairs is None:
+        return half / (n * n)
+    denominator = n * n - pairs.counts.sum()
+    if denominator <= 0:
+        return np.zeros(n_units)
+    return (half - (same_unit_sums(clean, modified, pairs) - pairs.counts / 2.0)) / denominator
 
 
 def permutation_p_value(contributions: np.ndarray, flips: np.ndarray) -> float:
@@ -222,19 +335,20 @@ def permutation_p_value(contributions: np.ndarray, flips: np.ndarray) -> float:
 class PooledBatches:
     """Random batches of test records and the two-sample tests of a batch against calibration scores.
 
-    A batch of size ``N`` is drawn without replacement while ``N`` does not
-    exceed the number of test records and with replacement beyond that
-    (``resampled[N]`` is then true: the batch repeats records, which is an
-    extrapolation from the records at hand). The batches are drawn once and
-    reused for every detector and condition of a split.
+    A batch of size ``N`` is drawn without replacement. Sizes above the
+    number of test records are not run (``unsupported``): a batch that
+    repeats records is tested as if its values were independent, which
+    neither holds the level nor estimates what a real batch of that size
+    would show. The batches are drawn once and reused for every detector
+    and condition of a split.
 
     ``rates`` tests each batch against the calibration scores with a
     two-sided Mann-Whitney test (normal approximation with tie and
     continuity corrections) and a Kolmogorov-Smirnov test (asymptotic
     distribution; conservative for scores with ties) and returns the
-    fraction of batches rejected at ``alpha``. Called on modified scores it
-    is a detection rate. Called on the clean test scores it is the
-    false-alarm rate of the same audit, which is not ``alpha`` when
+    fraction of batches rejected at the nominal level ``alpha``. Called on
+    modified scores it is a detection rate. Called on the clean test scores
+    it is the level the audit actually has, which exceeds ``alpha`` when
     calibration and test documents differ, and has to be read next to it.
     """
 
@@ -248,18 +362,17 @@ class PooledBatches:
         self.n_batches = int(n_batches)
         # per batch size: how often each record is in each batch, shape (n_batches, n_records)
         self.membership: dict[int, np.ndarray] = {}
-        self.resampled: dict[int, bool] = {}
+        self.unsupported: list[int] = []
         for size in (int(s) for s in sizes):
             if size < 1:
                 raise ValueError("batch sizes must be positive")
-            if size <= self.n_records:
-                chosen = rng.permuted(np.tile(np.arange(self.n_records), (self.n_batches, 1)), axis=1)[:, :size]
-                member = np.zeros((self.n_batches, self.n_records))
-                np.put_along_axis(member, chosen, 1.0, axis=1)
-            else:
-                member = rng.multinomial(size, np.full(self.n_records, 1.0 / self.n_records), size=self.n_batches).astype(np.float64)
+            if size > self.n_records:
+                self.unsupported.append(size)
+                continue
+            chosen = rng.permuted(np.tile(np.arange(self.n_records), (self.n_batches, 1)), axis=1)[:, :size]
+            member = np.zeros((self.n_batches, self.n_records))
+            np.put_along_axis(member, chosen, 1.0, axis=1)
             self.membership[size] = member
-            self.resampled[size] = size > self.n_records
 
     def p_values(self, calibration_scores: np.ndarray, scores: np.ndarray) -> dict[int, dict[str, np.ndarray]]:
         """Per batch size, the Mann-Whitney (``mw``) and Kolmogorov-Smirnov (``ks``) p-values of every batch."""
@@ -523,6 +636,21 @@ class FittedSplit:
     def n_test_units(self) -> int:
         return int(self.test_unit_ids.size)
 
+    @property
+    def test_pairs(self) -> UnitPairs:
+        """Each test record with the modified versions of the records of its own unit (itself included)."""
+        if "test_pairs" not in self.cache:
+            self.cache["test_pairs"] = unit_pairs(self.test_unit, self.test_unit, self.n_test_units)
+        return self.cache["test_pairs"]
+
+    @property
+    def test_unit_counts(self) -> np.ndarray:
+        """How often each test unit was drawn in each bootstrap replicate, shape ``(replicates, units)``."""
+        if "test_unit_counts" not in self.cache:
+            first = np.unique(self.test_unit, return_index=True)[1]
+            self.cache["test_unit_counts"] = self.test_weights[:, first]
+        return self.cache["test_unit_counts"]
+
     def score(self, x: np.ndarray) -> dict[str, np.ndarray]:
         out: dict[str, np.ndarray] = {}
         for unit in self.units:
@@ -599,7 +727,14 @@ def fit_split(
 
 @dataclass
 class Cell:
-    """One detector on one condition in one split."""
+    """One detector on one condition in one split.
+
+    Both statistics are taken over pairs of records from different units
+    (``auc_cross``): an auditor of a new document holds no clean chunk of
+    it, and counting a modified record against its own clean version, or
+    against clean records of its own document, moves the estimate away from
+    1/2. NaN when the test fold is a single unit.
+    """
 
     a_plus: float
     a_fold: float
@@ -661,12 +796,14 @@ def evaluate_condition(fitted: FittedSplit, modified_test: np.ndarray, fpr_level
     """Score modified versions of the split's test vectors with every fitted detector.
 
     ``modified_test[i]`` is the modified version of test record ``i``. Per
-    detector the result holds both statistics with their bootstrap
-    replicates, the per-unit terms of the permutation test, the fixed-FPR
-    operating points the folds support, and (unless ``pooled`` is false or
-    the split was fitted without batches) pooled detection rates.
+    detector the result holds both statistics (over pairs of records from
+    different units) with their bootstrap replicates, the per-unit terms of
+    the permutation test, the fixed-FPR operating points the folds support,
+    and (unless ``pooled`` is false or the split was fitted without batches)
+    pooled detection rates.
     """
     scores = fitted.score(modified_test)
+    pairs, unit_counts = fitted.test_pairs, fitted.test_unit_counts
     doubled = fitted.cache.setdefault("doubled_weights", np.concatenate([fitted.test_weights, fitted.test_weights], axis=1))
     total = fitted.test_weights.sum(axis=1)
     n_units = fitted.n_test_units
@@ -681,12 +818,12 @@ def evaluate_condition(fitted: FittedSplit, modified_test: np.ndarray, fpr_level
         u_mod = _pit_rows(mod, entry["cal_sorted"], ones)[0]
         u_rows = np.concatenate([entry["u_clean_rows"], _pit_rows(mod, entry["cal_sorted"], entry["cal_weights"])], axis=1)
         cell = Cell(
-            a_plus=auc_plus(clean, mod),
-            a_fold=auc_plus(entry["u_clean"], u_mod),
-            rep_plus=weighted_auc(both, doubled, n),
-            rep_fold=weighted_auc(u_rows, doubled, n),
-            perm_plus=paired_rank_contributions(clean, mod, fitted.test_unit, n_units),
-            perm_fold=paired_rank_contributions(entry["u_clean"], u_mod, fitted.test_unit, n_units),
+            a_plus=auc_cross(clean, mod, pairs),
+            a_fold=auc_cross(entry["u_clean"], u_mod, pairs),
+            rep_plus=auc_cross_replicates(both, doubled, n, pairs, unit_counts),
+            rep_fold=auc_cross_replicates(u_rows, doubled, n, pairs, unit_counts),
+            perm_plus=paired_rank_contributions(clean, mod, fitted.test_unit, n_units, pairs),
+            perm_fold=paired_rank_contributions(entry["u_clean"], u_mod, fitted.test_unit, n_units, pairs),
             identical=bool(np.array_equal(clean, mod)),
         )
         for alpha, sides in entry["thresholds"].items():
@@ -707,10 +844,12 @@ def null_control(fitted: FittedSplit) -> dict[str, dict]:
     """Clean calibration scores against clean test scores, per detector.
 
     ``a_plus`` is 0.5 when the two folds are exchangeable; a value away from
-    0.5 measures how much documents differ from each other in this score,
-    which is the noise floor of every other row. Replicates resample the
-    documents of both folds. ``pooled`` holds the false-alarm rates of the
-    batch tests on clean test vectors.
+    0.5 measures how much documents differ from each other in this score.
+    That is the noise floor of comparisons with calibration scores (fixed
+    false-positive rates, pooled detection), not of the paired statistics,
+    in which document differences cancel. Replicates resample the documents
+    of both folds. ``pooled`` holds the realised level of the batch tests on
+    clean test vectors.
     """
     weights = np.concatenate([fitted.cal_weights, fitted.test_weights], axis=1)
     out = {}
@@ -728,10 +867,17 @@ def null_control(fitted: FittedSplit) -> dict[str, dict]:
 
 
 def interval(replicates: np.ndarray, level: float = 0.95) -> tuple[float, float]:
-    """Central interval of the pooled bootstrap replicates (NaN replicates are ignored)."""
+    """Central interval of the pooled bootstrap replicates (NaN replicates are ignored).
+
+    Each bound is the order statistic on the outer side of the quantile, so
+    a bound far in the tail is never interpolated towards the middle.
+    """
     a = (1.0 - level) / 2.0
-    lo, hi = np.nanquantile(np.asarray(replicates, dtype=np.float64), [a, 1.0 - a])
-    return (float(lo), float(hi))
+    x = np.asarray(replicates, dtype=np.float64).reshape(-1)
+    x = x[~np.isnan(x)]
+    if x.size == 0:
+        return (math.nan, math.nan)
+    return (float(np.quantile(x, a, method="lower")), float(np.quantile(x, 1.0 - a, method="higher")))
 
 
 def decide(rep_plus: np.ndarray, rep_fold: np.ndarray, level: float = cfg.DETECTION_LEVEL,
@@ -745,10 +891,15 @@ def decide(rep_plus: np.ndarray, rep_fold: np.ndarray, level: float = cfg.DETECT
     claim is "some detector detects"). ``at_chance``: the 95% intervals of
     both statistics lie inside ``1/2 +- margin`` (all must hold, so no
     correction is needed). Neither may hold: the cell is then undecided.
+    A folded statistic far *below* 1/2 (modified scores nearer the middle
+    than clean ones) is not a way to detect here; such a cell is undecided.
+    Bounds are outer order statistics of the replicates (``interval``).
     """
     a = alpha / (3.0 * family)
-    lcb_plus, ucb_plus = np.nanquantile(rep_plus, [a, 1.0 - a])
-    lcb_fold = np.nanquantile(rep_fold, a)
+    lcb_plus, ucb_plus = interval(rep_plus, 1.0 - 2.0 * a)
+    lcb_fold = interval(rep_fold, 1.0 - 2.0 * a)[0]
+    if math.isnan(lcb_plus) or math.isnan(lcb_fold):
+        return {"detected": False, "how": None, "at_chance": False}
     how = "plus" if lcb_plus > level else "minus" if ucb_plus < 1.0 - level else "fold" if lcb_fold > level else None
     lo_p, hi_p = interval(rep_plus)
     lo_f, hi_f = interval(rep_fold)
@@ -780,6 +931,18 @@ def crossing(deltas: np.ndarray, curves: np.ndarray, level: float) -> np.ndarray
         frac = (level - below) / (over - below)
         out[inner] = np.exp(np.log(deltas[j - 1]) + frac * (np.log(deltas[j]) - np.log(deltas[j - 1])))
     return out
+
+
+def crossing_either(deltas: np.ndarray, curves: np.ndarray, level: float) -> tuple[np.ndarray, np.ndarray]:
+    """``crossing`` for a statistic that may leave 1/2 in either direction.
+
+    Returns the smaller of ``crossing(curve)`` and ``crossing(1 - curve)``
+    per curve, and whether it is the falling one (the curve goes below
+    ``1 - level``, which the decision rule counts as detected too).
+    """
+    curves = np.atleast_2d(np.asarray(curves, dtype=np.float64))
+    up, down = crossing(deltas, curves, level), crossing(deltas, 1.0 - curves, level)
+    return np.minimum(up, down), down < up
 
 
 def chain_from_top(deltas: Sequence[float], holds: Sequence[bool]) -> float | None:
@@ -824,24 +987,36 @@ def summarise_cells(cells: Sequence[Cell], n_units: int, n_test_units: float, fa
     primary level with the bounds corrected for ``family`` detectors (used
     for "some detector detects").
     """
-    plus = np.array([c.a_plus for c in cells])
-    fold = np.array([c.a_fold for c in cells])
+    # a split whose test fold is one unit has no pair of different units and gives NaN
+    plus = np.array([c.a_plus for c in cells], dtype=np.float64)
+    fold = np.array([c.a_fold for c in cells], dtype=np.float64)
+    defined = ~(np.isnan(plus) | np.isnan(fold))
+    plus, fold = plus[defined], fold[defined]
     row: dict = {
-        "n_splits": len(cells),
-        "a_plus": float(plus.mean()), "a_fold": float(fold.mean()),
-        "a_plus_splits": [float(plus.min()), float(np.median(plus)), float(plus.max())],
-        "a_fold_splits": [float(fold.min()), float(np.median(fold)), float(fold.max())],
+        "n_splits": len(cells), "n_splits_defined": int(defined.sum()),
+        "a_plus": math.nan, "a_fold": math.nan, "a_plus_splits": [math.nan] * 3, "a_fold_splits": [math.nan] * 3,
         "interval": None,
         "identical": bool(all(c.identical for c in cells)),
     }
+    if plus.size == 0:
+        return row
+    row.update({
+        "a_plus": float(plus.mean()), "a_fold": float(fold.mean()),
+        "a_plus_splits": [float(plus.min()), float(np.median(plus)), float(plus.max())],
+        "a_fold_splits": [float(fold.min()), float(np.median(fold)), float(fold.max())],
+    })
     if n_units < cfg.MIN_UNITS_FOR_INTERVAL:
         return row
     rep_plus = np.concatenate([c.rep_plus for c in cells])
     rep_fold = np.concatenate([c.rep_fold for c in cells])
     row["interval"] = {"a_plus": list(interval(rep_plus)), "a_fold": list(interval(rep_fold))}
-    perfect = plus.min() == plus.max() and plus[0] in (0.0, 1.0)
-    row["degenerate"] = bool(perfect and np.nanmin(rep_plus) == np.nanmax(rep_plus))
-    if row["degenerate"]:
+
+    def single_point(values: np.ndarray, replicates: np.ndarray) -> bool:
+        return bool(values.min() == values.max() and values[0] in (0.0, 1.0) and np.nanmin(replicates) == np.nanmax(replicates))
+
+    row["degenerate"] = single_point(plus, rep_plus)
+    row["degenerate_fold"] = single_point(fold, rep_fold)
+    if row["degenerate"] or row["degenerate_fold"]:
         row["new_unit_bound"] = zero_event_bound(int(round(n_test_units)))
     row["decision"] = {f"{level:g}": decide(rep_plus, rep_fold, level=level)
                        for level in (cfg.DETECTION_LEVEL, *cfg.SENSITIVITY_LEVELS)}

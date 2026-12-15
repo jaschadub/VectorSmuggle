@@ -172,6 +172,7 @@ def run_split(seed: int) -> dict:
         "names": fitted.names,
         "not_applicable": fitted.not_applicable,
         "test_unit_ids": fitted.test_unit_ids,
+        "pooled_sizes": [],
         "conditions": conditions,
         "cells": cells,
         "null": ek.null_control(fitted),
@@ -238,10 +239,11 @@ def write_report(out_dir: Path, summary: dict) -> None:
                   f"{c['bits_per_record']} | {c['delta_mean']:.2g} | {c['cos_mean']:.6f} | {c['on_native_grid']:.2f} | {ber} |")
 
     md.append("\n## 2. Per-record detection\n")
-    md.append("`A+`: probability that a carrier record scores above a clean one in the detector's declared direction; `Af`: the same "
-              "for the score folded around the middle of the clean calibration scores. Intervals: 95%, documents resampled, pooled "
-              "over splits. `=`: the detector gives every carrier record the score of its clean version. `†`: every carrier record "
-              "above every clean one in every replicate.\n")
+    md.append("`A+`: probability that a carrier record scores above a clean record of another document in the detector's declared "
+              "direction; `Af`: the same for the score folded around the middle of the clean calibration scores. Intervals: "
+              "conservative 95% (central 95% of single-split bootstrap replicates pooled over splits, documents resampled). `=`: "
+              "the detector gives every carrier record the score of its clean version. `†`: exactly 0 or 1 in every split and "
+              "replicate.\n")
     head = "| message and channel | " + " | ".join(detectors) + " |"
     sep = "|---|" + "---:|" * len(detectors)
     for stat, label in (("a_plus", "A+"), ("a_fold", "Af")):

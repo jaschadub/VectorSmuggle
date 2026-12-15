@@ -7,7 +7,7 @@ A detector that fires on honest new data cannot be deployed, so every
 detection result of ``scripts/eval_detection.py`` has to be read next to the
 false-positive rate measured here. No vector in a drift row is modified: all
 of them are clean model output. The protocol is that of
-``analysis/evalkit.py`` (version 2, constants in ``analysis/eval_config.py``).
+``analysis/evalkit.py`` (version 3, constants in ``analysis/eval_config.py``).
 
 Every rung of the ladder is built the same way. A set ``D`` of clean vectors
 is put aside. The rest of the home corpus is split by whole documents into
