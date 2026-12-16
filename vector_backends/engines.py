@@ -53,9 +53,12 @@ opensearch     Docker    k-NN plugin
 =============  ========  ===============================================
 
 Containers are started one at a time (``start`` refuses while another
-``vs-eval-*`` container exists), bound to 127.0.0.1 on ports Docker picks,
-with a memory limit, from images that are already present (never pulled),
-and removed by ``stop``. A container named anything else is never touched.
+container with the same name prefix exists; the prefix is ``vs-eval-``
+unless the caller passes ``container_prefix``), bound to 127.0.0.1 on ports
+Docker picks, with a memory limit, from images that are already present
+(never pulled), and removed by ``stop``. Containers are addressed by the
+name this module gave them, through the Docker CLI; a container named
+anything else is never touched, and no process is ever signalled directly.
 
 Scores are the engine's own numbers: ``Hit.score`` is what the client
 returned, and ``Engine.score_kind(metric)`` says what it means (a similarity
@@ -256,16 +259,23 @@ class Engine:
 
         Keys: ``dim``, ``metric``, ``options``, ``harness_cast`` (dtype this
         class had to cast to before the write, or ``None``), ``code_bits``
-        (bits per vector of a code-only store, or ``None``), plus engine
-        specific observations added by ``finalize``.
+        (bits per vector of a code-only store, or ``None``),
+        ``codebook_bits`` (bits of what such a store derives from the
+        written vectors and shares between all records: trained centroids,
+        value ranges; 0 when the code needs none), plus engine specific
+        observations added by ``finalize``. Bookkeeping whose key starts
+        with an underscore is left out.
         """
-        return dict(self._info[name])
+        return {key: value for key, value in self._info[name].items() if not key.startswith("_")}
 
     def _register(self, name: str, dim: int, metric: str, options: Mapping[str, Any], **extra: Any) -> None:
         if metric not in self.metrics:
             raise ConfigUnsupported(f"{self.name} has no {metric} metric (it has: {', '.join(self.metrics)})")
-        self._info[name] = {"dim": int(dim), "metric": metric, "options": dict(options), "harness_cast": None, "code_bits": None,
-                            **extra}
+        info = {"dim": int(dim), "metric": metric, "options": dict(options), "harness_cast": None, "code_bits": None,
+                "codebook_bits": None, **extra}
+        if info["code_bits"] is not None and info["codebook_bits"] is None:
+            info["codebook_bits"] = 0
+        self._info[name] = info
 
     # --- records -------------------------------------------------------------
     def write(self, name: str, ids: Sequence[str], vectors: np.ndarray, metadata: Sequence[str] | None = None) -> None:
@@ -355,7 +365,11 @@ class FaissEngine(Engine):
         if kind.startswith("ivfpq") and dim % m:
             raise ConfigUnsupported(f"the dimension {dim} is not a multiple of m = {m} sub-vectors")
         code_bits = {"sq8": 8 * dim, "sqfp16": 16 * dim, "ivfpq": m * nbits + math.ceil(math.log2(nlist))}.get(kind)
-        self._register(name, dim, metric, options, code_bits=code_bits, index=kind, m=m, nbits=nbits, nlist=nlist)
+        # shared by all records and trained on them: the range of every dimension (two float32 numbers), or the
+        # centroids of the sub-quantisers (2**nbits * dim numbers) and of the inverted lists (nlist * dim numbers)
+        codebook_bits = {"sq8": 2 * dim * 32, "sqfp16": 0, "ivfpq": ((1 << nbits) + nlist) * dim * 32}.get(kind)
+        self._register(name, dim, metric, options, code_bits=code_bits, codebook_bits=codebook_bits, index=kind, m=m, nbits=nbits,
+                       nlist=nlist)
         self._cols[name] = {"index": None, "ids": [], "pos": {}, "meta": {}}
 
     def drop(self, name: str) -> None:
@@ -389,6 +403,11 @@ class FaissEngine(Engine):
         index.add(x)
         if kind == "ivfpq":
             index.make_direct_map()
+        # A quantiser is trained on the vectors of this write. FAISS asks for 39 vectors per centroid; with fewer,
+        # k-means puts some centroids on single vectors and the index hands those vectors back exactly.
+        info["trained_on"] = int(x.shape[0])
+        if kind.startswith("ivfpq"):
+            info["training_recommended"] = 39 * max(1 << info["nbits"], info["nlist"])
         return index
 
     def write(self, name: str, ids: Sequence[str], vectors: np.ndarray, metadata: Sequence[str] | None = None) -> None:
@@ -600,9 +619,15 @@ class LanceDBEngine(Engine):
             if rows < 256:
                 raise ConfigUnsupported(f"an IVF-PQ index needs at least 256 rows to train, the table has {rows}")
             sub = int(info["options"].get("num_sub_vectors", max(1, info["dim"] // 16)))
-            tbl.create_index(metric=info["metric"], num_partitions=int(info["options"].get("num_partitions", 4)),
-                             num_sub_vectors=sub, index_type="IVF_PQ")
+            partitions = int(info["options"].get("num_partitions", 4))
+            try:
+                from lancedb.index import IvfPq
+            except ImportError:  # older releases take the settings as keyword arguments
+                tbl.create_index(metric=info["metric"], num_partitions=partitions, num_sub_vectors=sub, index_type="IVF_PQ")
+            else:
+                tbl.create_index("vector", config=IvfPq(distance_type=info["metric"], num_partitions=partitions, num_sub_vectors=sub))
             info["index_built"] = True
+            info["index_code_bits"] = sub * 8
 
     def read(self, name: str, ids: Sequence[str]) -> ReadResult:
         tbl, found, native = self._db.open_table(name), {}, "nothing returned"
@@ -650,15 +675,21 @@ def docker(*args: str, timeout: float = 120.0, check: bool = True) -> str:
     return done.stdout
 
 
-def evaluation_containers() -> list[str]:
-    """Names of all containers (running or not) that carry this module's prefix."""
-    out = docker("ps", "-a", "--filter", f"name=^{CONTAINER_PREFIX}", "--format", "{{.Names}}", check=False)
-    return [line.strip() for line in out.splitlines() if line.strip().startswith(CONTAINER_PREFIX)]
+def evaluation_containers(prefix: str | None = None) -> list[str]:
+    """Names of all containers (running or not) whose name starts with ``prefix`` (default: ``CONTAINER_PREFIX``)."""
+    prefix = CONTAINER_PREFIX if prefix is None else prefix
+    if not prefix:
+        raise ValueError("an empty container prefix would match every container")
+    out = docker("ps", "-a", "--filter", f"name=^{prefix}", "--format", "{{.Names}}", check=False)
+    return [line.strip() for line in out.splitlines() if line.strip().startswith(prefix)]
 
 
-def remove_evaluation_containers() -> list[str]:
-    """Stop and remove every ``vs-eval-*`` container (left over by a killed run). Nothing else is touched."""
-    names = evaluation_containers()
+def remove_evaluation_containers(prefix: str | None = None) -> list[str]:
+    """Stop and remove every container whose name starts with ``prefix`` (left over by a killed run).
+
+    Containers are addressed by name through the Docker CLI only; nothing with another name is touched.
+    """
+    names = evaluation_containers(prefix)
     for name in names:
         docker("rm", "-f", "-v", name, check=False)
     return names
@@ -687,9 +718,14 @@ class DockerEngine(Engine):
     run_args: ClassVar[tuple[str, ...]] = ()
     start_timeout: ClassVar[float] = 150.0
 
-    def __init__(self, cpus: float = 2.0, start_timeout: float | None = None) -> None:
+    def __init__(self, cpus: float = 2.0, start_timeout: float | None = None, container_prefix: str | None = None,
+                 cpu_shares: int | None = None) -> None:
         super().__init__()
         self.cpus = cpus
+        self.cpu_shares = cpu_shares
+        self.container_prefix = CONTAINER_PREFIX if container_prefix is None else container_prefix
+        if not self.container_prefix:
+            raise ValueError("the container prefix must not be empty")
         self.container: str | None = None
         self.ports: dict[int, int] = {}
         self.image_id: str | None = None
@@ -715,12 +751,14 @@ class DockerEngine(Engine):
         if docker("image", "inspect", self.image, "--format", "{{.Id}}", check=False).strip() == "":
             raise EngineUnavailable(f"image {self.image} is not present locally (images are never pulled by this harness)")
         self.image_id = docker("image", "inspect", self.image, "--format", "{{.Id}}").strip()
-        others = evaluation_containers()
+        others = evaluation_containers(self.container_prefix)
         if others:
             raise EngineUnavailable(f"another evaluation container exists ({', '.join(others)}): engines are started one at a time; "
                                     "remove a leftover with remove_evaluation_containers()")
-        self.container = f"{CONTAINER_PREFIX}{self.name}-{secrets.token_hex(3)}"
+        self.container = f"{self.container_prefix}{self.name}-{secrets.token_hex(3)}"
         args = ["create", "--pull", "never", "--name", self.container, "--memory", self.memory, "--cpus", str(self.cpus)]
+        if self.cpu_shares is not None:
+            args += ["--cpu-shares", str(int(self.cpu_shares))]
         for port in self.container_ports:
             args += ["-p", f"127.0.0.1::{port}"]
         for key, value in self.env.items():
@@ -826,7 +864,12 @@ class QdrantEngine(DockerEngine):
         distance = {"cosine": qm.Distance.COSINE, "dot": qm.Distance.DOT, "l2": qm.Distance.EUCLID}[metric]
         params: dict[str, Any] = {"size": dim, "distance": distance}
         if datatype != "float32":
-            params["datatype"] = qm.Datatype(datatype)
+            try:
+                params["datatype"] = qm.Datatype(datatype)
+            except ValueError as e:
+                self._info.pop(name, None)
+                known = ", ".join(str(member.value) for member in qm.Datatype)
+                raise ConfigUnsupported(f"this qdrant-client has no datatype {datatype!r} (it has: {known})") from e
         if "on_disk" in options:
             params["on_disk"] = bool(options["on_disk"])
         kwargs: dict[str, Any] = {}
@@ -1182,7 +1225,8 @@ class RedisEngine(DockerEngine):
     image = "redis/redis-stack-server:latest"
     container_ports = (6379,)
     write_batch = 500
-    _dtypes: ClassVar[Mapping[str, Any]] = {"FLOAT32": np.float32, "FLOAT16": np.float16, "FLOAT64": np.float64}
+    # the blob of a vector field is little-endian whatever the byte order of this machine
+    _dtypes: ClassVar[Mapping[str, Any]] = {"FLOAT32": np.dtype("<f4"), "FLOAT16": np.dtype("<f2"), "FLOAT64": np.dtype("<f8")}
 
     def _connect(self) -> None:
         try:
@@ -1245,8 +1289,8 @@ class RedisEngine(DockerEngine):
     def write(self, name: str, ids: Sequence[str], vectors: np.ndarray, metadata: Sequence[str] | None = None) -> None:
         info, x, meta = self._info[name], _as_float32(vectors), self._meta(len(ids), metadata)
         dtype = self._dtypes[info["type"]]
-        if dtype is not np.float32:
-            info["harness_cast"] = np.dtype(dtype).name
+        if info["type"] != "FLOAT32":
+            info["harness_cast"] = dtype.name
         for s in _batches(len(ids), self.write_batch):
             pipe = self._r.pipeline(transaction=False)
             for rid, vec, md in zip(ids[s], x[s], meta[s], strict=True):
@@ -1423,8 +1467,11 @@ class MilvusEngine(DockerEngine):
             for row in self._client.get(name, ids=list(ids[s]), output_fields=["vec", META_FIELD]):
                 vec = row["vec"]
                 native = f"{_type_name(vec)} (gRPC)"
+                # a half-precision field comes back as the raw little-endian bytes, wrapped in a one-element list
+                if isinstance(vec, (list, tuple)) and len(vec) == 1 and isinstance(vec[0], (bytes, bytearray)):
+                    vec = vec[0]
                 if isinstance(vec, (bytes, bytearray)):
-                    vec = np.frombuffer(vec, dtype=np.float16 if info["field"] == "FLOAT16_VECTOR" else np.float32)
+                    vec = np.frombuffer(vec, dtype="<f2" if info["field"] == "FLOAT16_VECTOR" else "<f4")
                 found[row["id"]] = (vec, row.get(META_FIELD))
         return _order(ids, found, native, info["dim"])
 
@@ -1448,10 +1495,11 @@ class OpenSearchEngine(DockerEngine):
 
     Options: ``knn_engine`` = ``faiss`` (default) or ``lucene``; ``mode`` =
     ``on_disk`` with ``compression_level`` (quantised index, full-precision
-    vectors kept for rescoring); ``encoder`` (dict, e.g. the Faiss ``sq`` /
-    ``fp16`` encoder); ``data_type``; ``derived_source`` = ``True`` /
-    ``False`` sets ``index.knn.derived_source.enabled`` (when on, the vector
-    is not kept in ``_source`` but rebuilt from the index on read).
+    vectors kept for rescoring); ``encoder`` (dict, e.g. the Faiss ``sq``
+    encoder with 16 bits); ``data_type`` (``half_float`` stores half
+    precision); ``derived_source`` = ``True`` / ``False`` sets
+    ``index.knn.derived_source.enabled`` (when on, the vector is not kept in
+    ``_source`` but rebuilt from the index on read).
     """
 
     name = "opensearch"
@@ -1469,7 +1517,8 @@ class OpenSearchEngine(DockerEngine):
         except ImportError as e:
             raise EngineUnavailable(f"opensearch-py is not installed: {e}") from e
         self._client = OpenSearch(hosts=[{"host": "127.0.0.1", "port": self.ports[9200]}], use_ssl=False, timeout=120)
-        self._client.cluster.health(wait_for_status="yellow", timeout="2s")
+        # ``timeout`` as a keyword is the client's request timeout (a number); the server-side wait goes in ``params``
+        self._client.cluster.health(params={"wait_for_status": "yellow", "timeout": "2s", "request_timeout": 10})
         self._server = self._client.info()["version"]
 
     def _disconnect(self) -> None:
@@ -1489,7 +1538,9 @@ class OpenSearchEngine(DockerEngine):
                 "l2": "_score = 1 / (1 + squared Euclidean distance) (higher is closer)"}[metric]
 
     def create(self, name: str, dim: int, metric: str, **options: Any) -> None:
-        self._register(name, dim, metric, options)
+        # a half-precision field is all the index holds; with the source kept, the document still has the numbers sent
+        half_only = options.get("data_type") == "half_float" and options.get("derived_source") is not False
+        self._register(name, dim, metric, options, code_bits=16 * dim if half_only else None)
         space = {"cosine": "cosinesimil", "dot": "innerproduct", "l2": "l2"}[metric]
         vec: dict[str, Any] = {"type": "knn_vector", "dimension": dim, "space_type": space}
         if "mode" in options:
@@ -1645,8 +1696,10 @@ STANDARD_CONFIGS: tuple[EngineConfig, ...] = (
     _cfg("opensearch", "lucene HNSW", "cosine", knn_engine="lucene"),
     _cfg("opensearch", "faiss HNSW, derived source off", "cosine", derived_source=False),
     _cfg("opensearch", "on_disk mode (32x)", "l2", originals="float32+codes", mode="on_disk", compression_level="32x"),
-    _cfg("opensearch", "faiss HNSW + fp16 encoder", "l2", originals="float32+codes",
-         encoder={"name": "sq", "parameters": {"type": "fp16"}}),
+    _cfg("opensearch", "on_disk mode (32x)", "cosine", originals="float32+codes", mode="on_disk", compression_level="32x"),
+    _cfg("opensearch", "faiss HNSW + 16-bit sq encoder", "l2", originals="float32+codes",
+         encoder={"name": "sq", "parameters": {"bits": 16}}),
+    _cfg("opensearch", "faiss HNSW, half_float data type", "l2", originals="codes", data_type="half_float"),
 )
 
 
