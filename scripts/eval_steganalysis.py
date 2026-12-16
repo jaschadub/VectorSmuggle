@@ -37,7 +37,9 @@ standardised raw coordinates, which can only see a shift of the mean and is
 kept as the baseline a reader expects.
 
 Statistics. ``A+`` is the probability that the classifier scores a modified
-test vector above a clean one. The point estimate is the mean over splits,
+test vector above a clean test vector of another document (pairs inside one
+document are left out, as in the protocol). The point estimate is the mean
+over splits,
 the interval comes from resampling whole test documents in every split and
 pooling the replicates (``evalkit.summarise_cells``, which calls
 ``evalkit.interval`` and ``evalkit.decide``). A verdict is "detected" or
@@ -821,14 +823,8 @@ def _cell(row: dict | None) -> str:
         return "n/a"
     if row["identical"]:
         return "="
-    value = row["a_plus"]
-    if row["interval"] is None:
-        lo, _, hi = row["a_plus_splits"]
-        return f"{value:.2f} ({lo:.2f}–{hi:.2f})"
-    if row.get("degenerate"):
-        return f"{value:.2f}†"
-    lo, hi = row["interval"]["a_plus"]
-    return f"{value:.2f} [{lo:.2f}, {hi:.2f}]"
+    # the detection driver's cell: more decimals when the bounds would print like the estimate
+    return detection._cell(row, "a_plus")
 
 
 def _n(entry: dict) -> str:
@@ -880,14 +876,15 @@ def write_report(out_dir: Path, summary: dict) -> None:
               "mean only and cannot see a zero-mean change, however large.")
     for name, reason in summary["features"]["not_applicable"].items():
         md.append(f"- Feature family `{name}` is not applicable: {reason}.")
-    md.append("- `A+`: probability that the classifier scores a modified test vector above a clean one (0.50 is chance). Statistics "
+    md.append("- `A+`: probability that the classifier scores a modified test vector above a clean test vector of another unit "
+              "(pairs inside one document, and a vector against its own clean version, are left out; 0.50 is chance). Statistics "
               "are those of the protocol (`evalkit.summarise_cells`, which calls `evalkit.interval` and `evalkit.decide`); the "
               "folded statistic is not used, because a classifier's score has a direction.")
     if with_intervals:
-        md.append("- Cells: mean over splits [95% interval from the pooled split x unit bootstrap of the test folds]. `†`: every "
-                  "pair is ordered the same way in every replicate; with about "
-                  f"{sizes['test_units']} test units the 95% upper bound on the rate at which a new unit breaks that is "
-                  f"{ek.zero_event_bound(int(round(sizes['test_units']))):.2%}. `=`: identical scores for both versions.")
+        md.append("- Cells: mean over splits [conservative 95% interval: the central 95% of the single-split bootstrap replicates "
+                  "of the test folds, pooled over splits; not a standard error]. `†`: exactly 0 or 1 in every split and every "
+                  f"replicate (no pair among the about {sizes['test_units']} test units of a split is ordered the other way), so "
+                  "no interval is printed. `=`: identical scores for both versions.")
         md.append(f"- Decisions: *detected* when the lower bound of A+ is above {primary} (or its upper bound below "
                   f"{1 - cfg.DETECTION_LEVEL:g}: informative with the order inverted), each bound one-sided at "
                   f"{cfg.ALPHA:g} / (3 x {len(CLASSIFIERS)} classifiers); *at chance* when the 95% interval lies within "
