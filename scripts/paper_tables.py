@@ -168,6 +168,39 @@ def latex_table(header: list[str], rows: list[list[str]], align: str | None = No
     return "\n".join(lines + ["\\bottomrule", "\\end{tabular}"]) + "\n"
 
 
+# short column heads for the printed tables; the Markdown tables keep the full names
+LATEX_HEADS = {"nearest neighbour": "k-NN", "coordinate": "coord.", "minor direction": "minor dir.", "stored as": "stored as",
+               "nomic-embed-text": "nomic", "all-minilm": "MiniLM", "nfcorpus": "NFCorpus", "quora": "Quora",
+               "raw output": "raw", "unit norm, float32": "unit"}
+
+
+def latex_short(text: str) -> str:
+    return LATEX_HEADS.get(text, text)
+
+
+def latex_channels(rows: list[list[str]], runs: list[tuple[str, str, str]]) -> str:
+    """The channel table with one column per run under a corpus / model / store header of three lines."""
+    def spans(values: list[str], first: int) -> tuple[str, str]:
+        cells, rules, start = [], [], 0
+        for i in range(1, len(values) + 1):
+            if i == len(values) or values[i] != values[start]:
+                cells.append(f"\\multicolumn{{{i - start}}}{{c}}{{{latex_short(values[start])}}}")
+                rules.append(f"\\cmidrule(lr){{{first + start}-{first + i - 1}}}")
+                start = i
+        return " & ".join(cells), "".join(rules)
+
+    corpora, models = [r[0] for r in runs], [f"{r[0]}|{r[1]}" for r in runs]
+    top, top_rules = spans(corpora, 2)
+    mid, mid_rules = spans(models, 2)
+    mid = mid.replace("nfcorpus|", "").replace("quora|", "")
+    for full, short in LATEX_HEADS.items():
+        mid = mid.replace("{" + full + "}", "{" + short + "}")
+    lines = [f"\\begin{{tabular}}{{@{{}}l{'c' * len(runs)}@{{}}}}", "\\toprule", " & " + top + " \\\\", top_rules,
+             " & " + mid + " \\\\", mid_rules, "encoder & " + " & ".join(latex_short(r[2]) for r in runs) + " \\\\", "\\midrule"]
+    lines += [" & ".join(r) + " \\\\" for r in rows]
+    return "\n".join(lines + ["\\bottomrule", "\\end{tabular}"]) + "\n"
+
+
 def build(root: Path = PROJECT_ROOT) -> tuple[dict[str, tuple[list[str], list[list[str]]]], list[str]]:
     """Every table as (header, rows), and the sources read (or missing)."""
     tables: dict[str, tuple[list[str], list[list[str]]]] = {}
@@ -189,6 +222,7 @@ def build(root: Path = PROJECT_ROOT) -> tuple[dict[str, tuple[list[str], list[li
         header = ["encoder", *(f"{corpus} {model} ({store})" for corpus, model, store, _ in detection.values())]
         tables["channels"] = (header, [[label, *("{}/{}/{}".format(*counts[run][label]) for run in detection)]
                                        for label, _ in ENCODER_ROUNDS])
+        RUNS["channels"] = [(corpus, model, store) for corpus, model, store, _ in detection.values()]
     rows = []
     for label, corpus, model, store in run_labels():
         path = latest("small_message", label, root)
@@ -206,6 +240,9 @@ def build(root: Path = PROJECT_ROOT) -> tuple[dict[str, tuple[list[str], list[li
                             "detection rate", "false alerts per million"], rows)
     return tables, sources
 
+
+# the runs behind the columns of a table, for the LaTeX header (filled by ``build``)
+RUNS: dict[str, list[tuple[str, str, str]]] = {}
 
 LEGENDS = {
     "resolution": f"Smallest relative displacement from which a detector family's curve stays beyond {cfg.DETECTION_LEVEL:g} "
@@ -230,7 +267,11 @@ def main(argv: list[str] | None = None) -> int:
     md = ["# Tables generated from results/\n"]
     for name, (header, rows) in tables.items():
         md += [f"## {name}\n", LEGENDS[name] + "\n", *markdown_table(header, rows), ""]
-        (args.out / f"table_{name}.tex").write_text(latex_table(header, rows), encoding="utf-8")
+        if name == "channels":
+            tex = latex_channels(rows, RUNS["channels"])
+        else:
+            tex = latex_table([latex_short(h) for h in header], [[latex_short(c) for c in r] for r in rows])
+        (args.out / f"table_{name}.tex").write_text(tex, encoding="utf-8")
     md += ["## Sources\n", *(f"- {s}" for s in sources)]
     (args.out / "tables.md").write_text("\n".join(md) + "\n", encoding="utf-8")
     print(f"wrote {len(tables)} table(s) to {args.out}")

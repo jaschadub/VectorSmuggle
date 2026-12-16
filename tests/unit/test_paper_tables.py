@@ -89,4 +89,18 @@ def test_tables_are_built_from_the_latest_run_and_name_their_sources(tmp_path):
     text = (tmp_path / "out" / "tables.md").read_text()
     assert "## resolution" in text and "## Sources" in text
     tex = (tmp_path / "out" / "table_resolution.tex").read_text()
-    assert "\\toprule" in tex and "$<$1e-04" in tex and "all-minilm" in tex
+    assert "\\toprule" in tex and "$<$1e-04" in tex and "MiniLM" in tex and "k-NN" in tex
+    channels = (tmp_path / "out" / "table_channels.tex").read_text()
+    assert "\\multicolumn{1}{c}{NFCorpus}" in channels and "\\multicolumn{1}{c}{MiniLM}" in channels
+    assert "encoder & unit" in channels and "rotation, skip & 0/0/1" in channels
+
+
+def test_channel_header_spans_runs_of_one_corpus_and_model():
+    tables = load_module()
+    runs = [("nfcorpus", "nomic-embed-text", "raw output"), ("nfcorpus", "nomic-embed-text", "unit norm, float32"),
+            ("nfcorpus", "all-minilm", "raw output"), ("quora", "all-minilm", "raw output")]
+    tex = tables.latex_channels([["low-bit", "5/0/0", "5/0/0", "4/1/0", "4/1/0"]], runs)
+    assert "\\multicolumn{3}{c}{NFCorpus} & \\multicolumn{1}{c}{Quora}" in tex
+    assert "\\multicolumn{2}{c}{nomic} & \\multicolumn{1}{c}{MiniLM} & \\multicolumn{1}{c}{MiniLM}" in tex
+    assert "\\cmidrule(lr){2-4}\\cmidrule(lr){5-5}" in tex and "encoder & raw & unit & raw & raw" in tex
+    assert tex.count("\\\\") == 4 and "low-bit & 5/0/0 & 5/0/0 & 4/1/0 & 4/1/0" in tex
