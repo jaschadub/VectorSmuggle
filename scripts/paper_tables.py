@@ -21,6 +21,22 @@ Tables:
 ``small``       per small-message run, message size and channel: records
                 needed, and the best detection rate at the false-positive
                 rate the calibration fold supports.
+``protect``     per setting of the rotation channel with the protecting
+                encoder: displacement, payload, and the verdicts of the large
+                detection runs (detected / inconclusive / at chance).
+``pooled``      per large detection run, for the protecting rotation settings
+                below the largest angle: how often a two-sample test on the
+                scores of a batch of modified vectors rejects, next to the
+                rate for batches of clean vectors.
+``classifier``  per classifier run: the statistic of the supervised
+                classifier on the protecting rotation settings and on the
+                smallest low-bit setting, with the levels it is detected at.
+``sizes``       vectors and documents in the fitting, calibration and test
+                folds of the detection and classifier runs.
+``drift``       per detector and model: the share of clean vectors flagged
+                at the calibrated false-positive rate, for new documents of
+                the calibration corpus and for the other corpus. Also written
+                as ``figure_drift.dat`` for the figure of the paper.
 ``payload``     per encoder round and model (unit-norm float32 store of the
                 first corpus): payload per vector, mean relative
                 displacement, and bit errors over bits tested.
@@ -65,6 +81,20 @@ RESOLUTION_COLUMNS = {
 }
 PROBE = "gaussian"
 ENGINE_LABEL = "nfcorpus_nomic"
+# two-sample test read in the pooled table, and the clean-batch rate above which a detector is not read
+POOLED_TEST = "ks"
+POOLED_CLEAN_MAX = 0.01
+# drift runs: label pattern, the false-positive rate they are calibrated for, and names of the detectors in the figure
+DRIFT_LABEL = "nfcorpus_quora_{model}_l2"
+DRIFT_ALPHA = "0.05"
+DETECTOR_NAMES = {
+    "iforest": "Isolation Forest", "ocsvm": "One-Class SVM", "knn1": "nearest neighbour, k = 1", "knn5": "nearest neighbour, k = 5",
+    "pca": "principal components", "lowvar4": "least-variable coordinates, 4", "lowvar32": "least-variable coordinates, 32",
+    "diag": "per-coordinate distance", "minor1": "minor directions, 1", "minor8": "minor directions, 8",
+    "minor32": "minor directions, 32", "norm": "norm", "grid": "value grid", "repeats": "repeated values",
+}
+# the classifier of the steganalysis runs that is trained with a key other than the test key
+CLASSIFIER = ("structural_gbt", "different")
 # what a collection did to the vectors it was given, in the order the classes are tested
 STORE_OUTCOMES = (
     ("kept", "returned the float32 bits"),
@@ -176,6 +206,141 @@ def payload_cells(summary: dict) -> dict[str, list[str]]:
     return out
 
 
+def verdict_kind(verdict: dict) -> str:
+    """One of ``detected``, ``chance`` (within the margin for every detector) and ``inconclusive``."""
+    if verdict["detected_by"]:
+        return "detected"
+    return "chance" if verdict["at_chance"] else "inconclusive"
+
+
+def protect_conditions(summary: dict) -> dict[float, tuple[str, dict]]:
+    """The rotation settings run with the protecting encoder, by angle: (condition name, condition)."""
+    return {c["eps"]: (name, c) for name, c in summary["conditions"].items()
+            if c["family"] == "arc_givens" and c.get("encoder") == "protect"}
+
+
+def protect_rows(summaries: list[dict]) -> list[list[str]]:
+    """Per protecting rotation setting: displacement, payload by dimension, and verdict counts over the runs."""
+    rows = []
+    for eps in sorted({e for s in summaries for e in protect_conditions(s)}):
+        found = [(s, *protect_conditions(s)[eps]) for s in summaries if eps in protect_conditions(s)]
+        kinds = [verdict_kind(s["verdicts"][name]) for s, name, _ in found]
+        payload = sorted({(s["dim"], c["payload_bytes"]) for s, _, c in found})
+        by = sorted({d for s, name, _ in found for d in s["verdicts"][name]["detected_by"]})
+        rows.append([f"{eps:g} rad, {found[0][2]['bits']} bits", span([c["delta_mean"] for _, _, c in found], ".2g"),
+                     " / ".join(str(b) for _, b in payload), str(kinds.count("detected")), str(kinds.count("inconclusive")),
+                     str(kinds.count("chance")), str(len(found)), ", ".join(by) or "none"])
+    return rows
+
+
+def percent(value: float) -> str:
+    return f"{100 * value:.1f}"
+
+
+def pooled_row(summary: dict) -> list[str]:
+    """Rejection rates of batches of clean and of modified vectors for the protecting rotation settings below the largest angle.
+
+    The norm check at each batch size, and at the largest size the detector other than the norm whose rate on modified
+    batches is highest among the detectors that reject at most ``POOLED_CLEAN_MAX`` of the clean batches.
+    """
+    settings = protect_conditions(summary)
+    names = {name for eps, (name, _) in settings.items() if eps < max(settings)}
+    sizes = [str(n) for n in summary["pooled_sizes"]]
+    rates: dict[tuple[str, str], list[float]] = {}
+    for r in summary["table"]:
+        if r["condition"] in names and r.get("pooled"):
+            for size in sizes:
+                value = r["pooled"].get(size, {}).get(POOLED_TEST)
+                if value is not None:
+                    rates.setdefault((r["detector"], size), []).append(value)
+
+    def clean(detector: str, size: str) -> float | None:
+        return (summary["null"][detector].get("pooled") or {}).get(size, {}).get(POOLED_TEST)
+
+    cells = []
+    for size in sizes:
+        values = rates.get(("norm", size))
+        if not values or clean("norm", size) is None:
+            cells += ["n/a", "n/a"]
+        else:
+            cells += [percent(clean("norm", size)), span([100 * v for v in values], ".1f")]
+    largest = sizes[-1]
+    eligible = [(max(v), d) for (d, size), v in rates.items()
+                if size == largest and d != "norm" and clean(d, size) is not None and clean(d, size) <= POOLED_CLEAN_MAX]
+    if not eligible:
+        return [*cells, "none", "n/a", "n/a"]
+    _, best = max(eligible)
+    return [*cells, best, percent(clean(best, largest)), span([100 * v for v in rates[(best, largest)]], ".1f")]
+
+
+def classifier_cells(summary: dict) -> dict[str, str]:
+    """Statistic, interval and detection levels of the supervised classifier: protecting rotation settings, smallest low-bit k."""
+    name, key = CLASSIFIER
+    levels = sorted(float(level) for level in (cfg.DETECTION_LEVEL, *cfg.SENSITIVITY_LEVELS))
+    low_bit = [c["k"] for c in summary["conditions"].values() if c.get("family") == "low_bit" and "k" in c]
+    out = {}
+    for r in summary["table"]:
+        c = summary["conditions"].get(r["condition"], {})
+        if r["classifier"] != name or r["key"] != key:
+            continue
+        if c.get("family") == "arc_givens" and c.get("encoder") == "protect":
+            label = f"rotation, {c['eps']:g} rad"
+        elif c.get("family") == "low_bit" and c.get("k") == min(low_bit):
+            label = "low-bit, fewest bits"
+        else:
+            continue
+        low, high = r["interval"]["a_plus"]
+        met = [level for level in levels if r["decision"][f"{level:g}"]["detected"]]
+        out[label] = f"{r['a_plus']:.2f} [{low:.2f}, {high:.2f}] " + (f"{max(met):g}" if met else "none")
+    return out
+
+
+def size_rows(runs: list[tuple[str, str, dict]]) -> list[list[str]]:
+    """Fold sizes per experiment and corpus; runs of one experiment and corpus that agree share a row."""
+    seen: dict[tuple, list[str]] = {}
+    for experiment, corpus, summary in runs:
+        z = summary["sizes"]
+        key = (experiment, corpus, z["fit"], z["cal"], z["test"], z.get("cal_units"), z.get("test_units"))
+        seen.setdefault(key, []).append(summary["label"])
+    rows = []
+    for (experiment, corpus, fit, cal, test, cal_units, test_units), labels in seen.items():
+        rows.append([experiment, corpus, str(len(labels)), f"{fit:,}", f"{cal:,}", f"{test:,}",
+                     "n/a" if cal_units is None else f"{cal_units:,}", "n/a" if test_units is None else f"{test_units:,}"])
+    return rows
+
+
+def drift_rates(summary: dict) -> dict[str, dict[str, tuple[float, float, float]]]:
+    """Per detector: (rate, low, high) of clean vectors flagged, for new documents and for the other corpus.
+
+    Read from the detectors fitted and calibrated on the first corpus, at ``DRIFT_ALPHA`` with a one-sided threshold.
+    """
+    home = summary["homes"][0]
+    out: dict[str, dict[str, tuple[float, float, float]]] = {}
+    for rung, name in (("documents", "new documents"), ("corpus", "other corpus")):
+        for detector, entry in home["rungs"][rung]["detectors"].items():
+            flagged = (entry.get("flagged") or {}).get(DRIFT_ALPHA, {}).get("one")
+            if flagged:
+                out.setdefault(detector, {})[name] = (flagged["rate"], *flagged["interval"])
+    return out
+
+
+def drift_table(runs: list[tuple[str, dict]]) -> tuple[list[str], list[list[str]], list[str]]:
+    """The drift table (header, rows) and the lines of the data file of the drift figure."""
+    rates = [(model, drift_rates(summary)) for model, summary in runs]
+    detectors = [d for d in DETECTOR_NAMES if all(d in r for _, r in rates)]
+    header = ["detector"] + [f"{model}: {what}" for model, _ in rates for what in ("new documents", "other corpus")]
+    rows, data = [], ["y label " + " ".join(f"m{i}_rate m{i}_minus m{i}_plus" for i in range(len(rates)))]
+    for index, detector in enumerate(detectors):
+        cells, numbers = [], []
+        for _, r in rates:
+            new, other = r[detector]["new documents"], r[detector]["other corpus"]
+            cells += [f"{100 * new[0]:.1f}", "{:.1f} [{:.1f}, {:.1f}]".format(*(100 * v for v in other))]
+            numbers += [100 * other[0], 100 * (other[0] - other[1]), 100 * (other[2] - other[0])]
+        rows.append([DETECTOR_NAMES[detector], *cells])
+        data.append(f"{len(detectors) - index} {{{DETECTOR_NAMES[detector]}}} " + " ".join(f"{v:.2f}" for v in numbers))
+    return header, rows, data
+
+
 def small_rows(summary: dict) -> list[dict]:
     """Per message size and channel of a small-message run: footprint and the best supported detection rate."""
     rows = []
@@ -279,7 +444,8 @@ def markdown_table(header: list[str], rows: list[list[str]]) -> list[str]:
 
 def latex_table(header: list[str], rows: list[list[str]], align: str | None = None, total_row: bool = False) -> str:
     def cell(text: str) -> str:
-        for a, b in (("\\", "\\textbackslash{}"), ("%", "\\%"), ("_", "\\_"), ("&", "\\&"), ("#", "\\#"), ("<", "$<$"), (">", "$>$")):
+        for a, b in (("\\", "\\textbackslash{}"), ("%", "\\%"), ("_", "\\_"), ("&", "\\&"), ("#", "\\#"), ("<", "$<$"), (">", "$>$"),
+                     ("\u2013", "--")):
             text = text.replace(a, b)
         return text
 
@@ -293,6 +459,9 @@ def latex_table(header: list[str], rows: list[list[str]], align: str | None = No
 
 # short column heads for the printed tables; the Markdown tables keep the full names
 LATEX_HEADS = {"nearest neighbour": "k-NN", "coordinate": "coord.", "minor direction": "minor dir.", "stored as": "stored as",
+               "angle, bits per pair": "setting", "bytes per vector, by dimension": "bytes, by dimension",
+               "fitting vectors": "fit", "calibration vectors": "calibration", "test vectors": "test",
+               "calibration documents": "calibration", "test documents": "test",
                "nomic-embed-text": "nomic", "all-minilm": "MiniLM", "nfcorpus": "NFCorpus", "quora": "Quora",
                "raw output": "raw", "unit norm, float32": "unit"}
 
@@ -301,8 +470,8 @@ def latex_short(text: str) -> str:
     return LATEX_HEADS.get(text, text)
 
 
-def latex_channels(rows: list[list[str]], runs: list[tuple[str, str, str]]) -> str:
-    """The channel table with one column per run under a corpus / model / store header of three lines."""
+def latex_channels(rows: list[list[str]], runs: list[tuple[str, str, str]], first: str = "encoder") -> str:
+    """A table with one column per run under a corpus / model / store header of three lines."""
     def spans(values: list[str], first: int) -> tuple[str, str]:
         cells, rules, start = [], [], 0
         for i in range(1, len(values) + 1):
@@ -319,7 +488,7 @@ def latex_channels(rows: list[list[str]], runs: list[tuple[str, str, str]]) -> s
     for full, short in LATEX_HEADS.items():
         mid = mid.replace("{" + full + "}", "{" + short + "}")
     lines = [f"\\begin{{tabular}}{{@{{}}l{'c' * len(runs)}@{{}}}}", "\\toprule", " & " + top + " \\\\", top_rules,
-             " & " + mid + " \\\\", mid_rules, "encoder & " + " & ".join(latex_short(r[2]) for r in runs) + " \\\\", "\\midrule"]
+             " & " + mid + " \\\\", mid_rules, first + " & " + " & ".join(latex_short(r[2]) for r in runs) + " \\\\", "\\midrule"]
     lines += [" & ".join(r) + " \\\\" for r in rows]
     return "\n".join(lines + ["\\bottomrule", "\\end{tabular}"]) + "\n"
 
@@ -331,6 +500,28 @@ def latex_payload(rows: list[list[str]], runs: list[tuple[str, str, str]]) -> st
     lines = [f"\\begin{{tabular}}{{@{{}}l{'rrr' * len(runs)}@{{}}}}", "\\toprule", " & " + groups + " \\\\", rules,
              "encoder" + " & bytes & displacement & bit errors" * len(runs) + " \\\\", "\\midrule"]
     lines += [" & ".join(c.replace("\u2013", "--") for c in r) + " \\\\" for r in rows]
+    return "\n".join(lines + ["\\bottomrule", "\\end{tabular}"]) + "\n"
+
+
+def latex_pooled(rows: list[list[str]], sizes: list[str]) -> str:
+    """The pooled table: the norm check at each batch size, then the other detector at the largest size."""
+    n = len(sizes)
+    count = lambda s: f"{int(s):,}".replace(",", "{,}")  # noqa: E731
+    groups = [f"\\multicolumn{{2}}{{c}}{{norm, $N={count(s)}$}}" for s in sizes]
+    groups.append(f"\\multicolumn{{3}}{{c}}{{other detector, $N={count(sizes[-1])}$}}")
+    rules = "".join(f"\\cmidrule(lr){{{4 + 2 * i}-{5 + 2 * i}}}" for i in range(n)) + f"\\cmidrule(lr){{{4 + 2 * n}-{6 + 2 * n}}}"
+    lines = [f"\\begin{{tabular}}{{@{{}}lll{'rr' * n}lrr@{{}}}}", "\\toprule", " & & & " + " & ".join(groups) + " \\\\", rules,
+             "corpus & model & stored as" + " & clean & modified" * n + " & detector & clean & modified \\\\", "\\midrule"]
+    lines += [" & ".join(latex_short(c).replace("\u2013", "--") for c in r) + " \\\\" for r in rows]
+    return "\n".join(lines + ["\\bottomrule", "\\end{tabular}"]) + "\n"
+
+
+def latex_sizes(rows: list[list[str]]) -> str:
+    """The fold-size table with vectors and documents under two group heads."""
+    lines = ["\\begin{tabular}{@{}llrrrrrr@{}}", "\\toprule",
+             " & & & \\multicolumn{3}{c}{vectors} & \\multicolumn{2}{c}{documents} \\\\", "\\cmidrule(lr){4-6}\\cmidrule(lr){7-8}",
+             "experiment & corpus & runs & fit & calibration & test & calibration & test \\\\", "\\midrule"]
+    lines += [" & ".join(latex_short(c).replace(",", "{,}") for c in r) + " \\\\" for r in rows]
     return "\n".join(lines + ["\\bottomrule", "\\end{tabular}"]) + "\n"
 
 
@@ -356,6 +547,13 @@ def build(root: Path = PROJECT_ROOT) -> tuple[dict[str, tuple[list[str], list[li
         tables["channels"] = (header, [[label, *("{}/{}/{}".format(*counts[run][label]) for run in detection)]
                                        for label, _ in ENCODER_ROUNDS])
         RUNS["channels"] = [(corpus, model, store) for corpus, model, store, _ in detection.values()]
+        tables["protect"] = (["angle, bits per pair", "displacement", "bytes per vector, by dimension", "detected", "inconclusive",
+                              "at chance", "runs", "detected by"], protect_rows([s for _, _, _, s in detection.values()]))
+        sizes = [str(n) for n in next(iter(detection.values()))[3]["pooled_sizes"]]
+        header = ["corpus", "model", "stored as", *(f"norm, {n}: {what}" for n in sizes for what in ("clean", "modified")),
+                  f"other detector, {sizes[-1]}", "clean", "modified"]
+        tables["pooled"] = (header, [[corpus, model, store, *pooled_row(s)] for corpus, model, store, s in detection.values()])
+        RUNS["pooled"] = sizes
         store = STORES[-1][0]
         shown = [(model, detection[f"{CORPORA[0]}_{model}_{store}"][3]) for model in MODELS if f"{CORPORA[0]}_{model}_{store}" in detection]
         if shown:
@@ -379,6 +577,37 @@ def build(root: Path = PROJECT_ROOT) -> tuple[dict[str, tuple[list[str], list[li
     if rows:
         tables["small"] = (["corpus", "model", "stored as", "message bits", "channel", "records", "delta", "best check",
                             "detection rate", "false alerts per million"], rows)
+    classifier = {}
+    for label, corpus, model, store in run_labels():
+        path = latest("steganalysis", label, root)
+        if path is None:
+            continue
+        summary = load(path)
+        classifier[label] = (corpus, model, store, summary)
+        sources.append(f"{path.parent.relative_to(root)} (commit {summary['git']['commit'][:7]})")
+    if classifier:
+        cells = {label: classifier_cells(s) for label, (_, _, _, s) in classifier.items()}
+        labels = list(dict.fromkeys(k for c in cells.values() for k in c))
+        header = ["setting", *(f"{corpus} {model} ({store})" for corpus, model, store, _ in classifier.values())]
+        tables["classifier"] = (header, [[k, *(cells[run].get(k, "n/a") for run in classifier)] for k in labels])
+        RUNS["classifier"] = [(corpus, model, store) for corpus, model, store, _ in classifier.values()]
+    runs = [("detection", corpus, s) for corpus, _, _, s in detection.values()]
+    runs += [("classifier", corpus, s) for corpus, _, _, s in classifier.values()]
+    if runs:
+        tables["sizes"] = (["experiment", "corpus", "runs", "fitting vectors", "calibration vectors", "test vectors",
+                            "calibration documents", "test documents"], size_rows(runs))
+    drift = []
+    for model in MODELS:
+        path = latest("drift", DRIFT_LABEL.format(model=model), root)
+        if path is None:
+            continue
+        summary = load(path)
+        drift.append((model, summary))
+        sources.append(f"{path.parent.relative_to(root)} (commit {summary['git']['commit'][:7]})")
+    if drift:
+        header, rows, data = drift_table(drift)
+        tables["drift"] = (header, rows)
+        FIGURE_DATA["figure_drift.dat"] = data
     path = latest("backends", ENGINE_LABEL, root)
     if path is None:
         sources.append(f"missing: results/backends/{ENGINE_LABEL}")
@@ -394,15 +623,33 @@ def build(root: Path = PROJECT_ROOT) -> tuple[dict[str, tuple[list[str], list[li
 
 
 # the runs behind the columns of a table, for the LaTeX header (filled by ``build``)
-RUNS: dict[str, list[tuple[str, str, str]]] = {}
+RUNS: dict[str, list] = {}
+# data files of figures, by file name (filled by ``build``)
+FIGURE_DATA: dict[str, list[str]] = {}
 
 LEGENDS = {
     "resolution": f"Smallest relative displacement from which a detector family's curve stays beyond {cfg.DETECTION_LEVEL:g} "
                   f"(or below {1 - cfg.DETECTION_LEVEL:g}) for all larger displacements; {PROBE} probe; best of the family's fixed "
                   "grid on either statistic (an envelope, not one detector). `<x`: already at the smallest displacement x; "
                   "`>x`: not at the largest displacement x.",
-    "channels": "Frozen channel operating points per encoder round: detected by some detector / not detected (undecided) / "
+    "channels": "Frozen channel operating points per encoder round: detected by some detector / inconclusive / "
                 f"at chance within {cfg.EQUIVALENCE_MARGIN:g} for every detector.",
+    "protect": "Rotation channel with the protecting encoder, per setting, over the large detection runs: mean relative "
+               f"displacement, payload by dimension, and the number of runs in which some detector meets the detection rule at "
+               f"{cfg.DETECTION_LEVEL:g}, in which every detector is within {cfg.EQUIVALENCE_MARGIN:g} of chance, and in which "
+               "neither holds (inconclusive).",
+    "pooled": "Share (%) of batches rejected by a two-sample Kolmogorov-Smirnov test of a detector's scores against the "
+              f"calibration scores at a nominal level of {cfg.POOLED_ALPHA:g}, for batches of clean vectors and for batches made "
+              "entirely of vectors modified by the rotation channel with the protecting encoder (range over its settings below "
+              "the largest angle). Left: the norm check at each batch size. Right: at the largest size, the detector other than "
+              f"the norm with the highest rate among those that reject at most {100 * POOLED_CLEAN_MAX:g}% of clean batches.",
+    "classifier": "Supervised classifier on structural features, trained with a key other than the test key: statistic A+ with "
+                  "its interval, followed by the highest level at which the detection rule is met (none: not at the lowest "
+                  "level).",
+    "drift": f"Share (%) of clean vectors flagged by detectors fitted and calibrated on NFCorpus for a false-positive rate "
+             f"of {100 * float(DRIFT_ALPHA):g}% (one-sided threshold): new documents of the same corpus, and the vectors of "
+             "Quora under the same model, with the interval of the latter.",
+    "sizes": "Vectors and documents per fold (means over the splits where they vary), after the caps on fold sizes.",
     "small": "One carrier record of a short message: records the message needs, mean relative displacement, and the highest "
              "detection rate of any detector at the false-positive rate the calibration fold supports, with the false alerts "
              "that threshold costs per million clean records.",
@@ -422,12 +669,15 @@ LEGENDS = {
 # column layout of the printed tables that need paragraph columns
 _RAGGED, _CENTRED = ">{\\raggedright\\arraybackslash}", ">{\\centering\\arraybackslash}"
 LATEX_ALIGN = {
+    "protect": "lllccccl",
     "config": f"{_RAGGED}p{{0.39\\linewidth}}{_RAGGED}p{{0.55\\linewidth}}",
     "stores": f"{_RAGGED}p{{0.30\\linewidth}}ccccc>{{\\raggedleft\\arraybackslash}}p{{0.12\\linewidth}}",
     "engines": "lc" + "".join(f"{_CENTRED}p{{{width}\\linewidth}}" for width in ("0.15", "0.15", "0.15", "0.17")),
 }
 # tables whose last row is a total, set off by a rule
 LATEX_TOTAL_ROW = {"engines"}
+# tables with one column per run under a corpus / model / store header
+LATEX_RUN_COLUMNS = {"channels": "encoder", "classifier": "setting"}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -440,14 +690,20 @@ def main(argv: list[str] | None = None) -> int:
     md = ["# Tables generated from results/\n"]
     for name, (header, rows) in tables.items():
         md += [f"## {name}\n", LEGENDS[name] + "\n", *markdown_table(header, rows), ""]
-        if name == "channels":
-            tex = latex_channels(rows, RUNS["channels"])
+        if name in LATEX_RUN_COLUMNS:
+            tex = latex_channels(rows, RUNS[name], LATEX_RUN_COLUMNS[name])
         elif name == "payload":
             tex = latex_payload(rows, RUNS["payload"])
+        elif name == "pooled":
+            tex = latex_pooled(rows, RUNS["pooled"])
+        elif name == "sizes":
+            tex = latex_sizes(rows)
         else:
             tex = latex_table([latex_short(h) for h in header], [[latex_short(c) for c in r] for r in rows], LATEX_ALIGN.get(name),
                               total_row=name in LATEX_TOTAL_ROW)
         (args.out / f"table_{name}.tex").write_text(tex, encoding="utf-8")
+    for name, lines in FIGURE_DATA.items():
+        (args.out / name).write_text("\n".join(lines) + "\n", encoding="utf-8")
     md += ["## Sources\n", *(f"- {s}" for s in sources)]
     (args.out / "tables.md").write_text("\n".join(md) + "\n", encoding="utf-8")
     print(f"wrote {len(tables)} table(s) to {args.out}")

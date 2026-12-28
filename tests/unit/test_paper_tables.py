@@ -23,9 +23,9 @@ def load_module():
 def detection_summary() -> dict:
     hat = lambda plus, fold: {"delta_hat_a_plus_0.75": {"value": plus}, "delta_hat_a_fold_0.75": {"value": fold}}  # noqa: E731
     detectors = {"iforest": hat(0.4, "inf"), "ocsvm": hat(0.2, 0.5), "knn1": hat("inf", "inf"), "norm": hat(0, 0.01)}
-    def channel(family, encoder, payload, delta, errors=0, bits=1_000_000):
+    def channel(family, encoder, payload, delta, errors=0, bits=1_000_000, **extra):
         return {"family": family, "encoder": encoder, "payload_bytes": payload, "delta_mean": delta, "bit_errors": errors,
-                "bits_tested": bits}
+                "bits_tested": bits, **extra}
 
     conditions = {
         "arc eps=pi b=10 pairs=13%": channel("arc_givens", "original", 63, 0.55),
@@ -42,7 +42,9 @@ def detection_summary() -> dict:
         "qim delta=0.01 M=4 store=f32 skip": {"detected_by": [], "at_chance": False},
         "low-bit k=4 at f32": {"detected_by": ["norm"], "at_chance": False},
     }
-    return {"protocol_version": 3, "dim": 384, "git": {"commit": "0123456789abcdef"}, "conditions": conditions, "verdicts": verdicts,
+    return {"protocol_version": 3, "dim": 384, "label": "run", "git": {"commit": "0123456789abcdef"}, "conditions": conditions,
+            "verdicts": verdicts, "sizes": {"fit": 4000, "cal": 3353, "test": 2000, "cal_units": 725, "test_units": 967},
+            "pooled_sizes": [100, 1000], "null": {}, "table": [],
             "resolution": {"gaussian": {"delta_max_reached": 1.0, "delta_min_reached": 1e-4, "detectors": detectors}}}
 
 
@@ -87,7 +89,7 @@ def test_tables_are_built_from_the_latest_run_and_name_their_sources(tmp_path):
         with gzip.open(run / "summary.json.gz", "wt", encoding="utf-8") as f:
             json.dump(summary, f)
     built, sources = tables.build(tmp_path)
-    assert set(built) == {"resolution", "channels", "payload", "config"}
+    assert set(built) == {"resolution", "channels", "protect", "pooled", "payload", "sizes", "config"}
     header, rows = built["resolution"]
     assert rows == [["nfcorpus", "all-minilm", "unit norm, float32", "0.2", ">1", "n/a", "n/a", "n/a", "<1e-04", "n/a"]]
     assert any("20260102_000000 (commit bbbbbbb" in s for s in sources) and sum(s.startswith("missing") for s in sources) == 8
@@ -187,3 +189,119 @@ def test_payload_cells_give_ranges_and_summed_bit_errors():
     assert cells["rotation, skip"] == ["237\u2013475", "0.0028\u20130.011", "3 / 5.0e6"]
     assert cells["low-bit"] == ["384", "5.7e-07", "0 / 1.0e6"] and cells["lattice, protect"] == ["n/a", "n/a", "n/a"]
     assert tables.span([2.0, 2.0], ".2g") == "2" and tables.span([1, 12], "d") == "1\u201312"
+
+
+def protect_summary(dim=384) -> dict:
+    summary = detection_summary()
+    summary["dim"] = dim
+    points = {0.005: (10, 230, 0.0029, []), 0.05: (5, 115, 0.028, []), 0.2: (7, 161, 0.11, ["minor32"])}
+    for eps, (bits, payload, delta, by) in points.items():
+        name = f"arc eps={eps:g} b={bits} store=f32 protect"
+        summary["conditions"][name] = {"family": "arc_givens", "encoder": "protect", "eps": eps, "bits": bits,
+                                       "payload_bytes": payload * dim // 384, "delta_mean": delta, "bit_errors": 0, "bits_tested": 10}
+        summary["verdicts"][name] = {"detected_by": by, "at_chance": eps == 0.005 and dim == 384}
+    pooled = lambda low, high: {"100": {"ks": low, "mw": 0.9}, "1000": {"ks": high, "mw": 0.9}}  # noqa: E731
+    summary["null"] = {"norm": {"pooled": pooled(0.001, 0.0)}, "minor32": {"pooled": pooled(0.002, 0.008)},
+                       "knn1": {"pooled": pooled(0.003, 0.02)}, "grid": {"pooled": None}}
+    rows = {"norm": [(0.345, 1.0), (0.411, 1.0), (0.9, 1.0)], "minor32": [(0.0, 0.001), (0.01, 0.565), (1.0, 1.0)],
+            "knn1": [(0.0, 0.7), (0.0, 0.8), (1.0, 1.0)]}
+    names = [n for n in summary["conditions"] if n.endswith("protect")]
+    summary["table"] = [{"condition": name, "detector": det, "pooled": pooled(*values[i])}
+                        for det, values in rows.items() for i, name in enumerate(names)]
+    summary["table"].append({"condition": names[0], "detector": "grid", "pooled": None})
+    return summary
+
+
+def test_verdict_kinds_and_protect_rows_count_runs():
+    tables = load_module()
+    assert tables.verdict_kind({"detected_by": ["norm"], "at_chance": False}) == "detected"
+    assert tables.verdict_kind({"detected_by": [], "at_chance": True}) == "chance"
+    assert tables.verdict_kind({"detected_by": [], "at_chance": False}) == "inconclusive"
+    rows = tables.protect_rows([protect_summary(384), protect_summary(768)])
+    assert rows[0] == ["0.005 rad, 10 bits", "0.0029", "230 / 460", "0", "1", "1", "2", "none"]
+    assert rows[1] == ["0.05 rad, 5 bits", "0.028", "115 / 230", "0", "2", "0", "2", "none"]
+    assert rows[2] == ["0.2 rad, 7 bits", "0.11", "161 / 322", "2", "0", "0", "2", "minor32"]
+
+
+def test_pooled_row_reads_the_norm_and_the_best_other_detector_with_a_clean_rate_within_the_cap():
+    tables = load_module()
+    row = tables.pooled_row(protect_summary())
+    # the largest angle is left out; knn1 rejects 2% of clean batches of 1000 and is not read
+    assert row == ["0.1", "34.5\u201341.1", "0.0", "100.0", "minor32", "0.8", "0.1\u201356.5"]
+    summary = protect_summary()
+    summary["null"]["minor32"]["pooled"]["1000"]["ks"] = 0.05
+    assert tables.pooled_row(summary)[-3:] == ["none", "n/a", "n/a"]
+
+
+def test_classifier_cells_give_the_highest_level_met():
+    tables = load_module()
+
+    def row(condition, a_plus, low, high, met, key="different", classifier="structural_gbt"):
+        levels = {level: {"detected": level in met} for level in ("0.6", "0.75", "0.9")}
+        return {"condition": condition, "classifier": classifier, "key": key, "a_plus": a_plus,
+                "interval": {"a_plus": [low, high]}, "decision": levels}
+
+    conditions = {"arc eps=0.05 b=5 store=f32 protect": {"family": "arc_givens", "encoder": "protect", "eps": 0.05},
+                  "arc eps=0.05 b=5 store=f32 skip": {"family": "arc_givens", "encoder": "skip", "eps": 0.05},
+                  "low-bit k=4 at f32": {"family": "low_bit", "k": 4}, "low-bit k=8 at f32": {"family": "low_bit", "k": 8}}
+    table = [row("arc eps=0.05 b=5 store=f32 protect", 0.625, 0.613, 0.638, {"0.6"}),
+             row("arc eps=0.05 b=5 store=f32 protect", 0.9, 0.8, 0.95, {"0.6", "0.75"}, key="same"),
+             row("arc eps=0.05 b=5 store=f32 skip", 0.99, 0.98, 1.0, {"0.6", "0.75", "0.9"}),
+             row("low-bit k=4 at f32", 0.735, 0.723, 0.746, {"0.6"}), row("low-bit k=8 at f32", 0.98, 0.97, 0.98, {"0.6", "0.75", "0.9"}),
+             row("low-bit k=4 at f32", 0.5, 0.4, 0.6, set(), classifier="linear_raw")]
+    cells = tables.classifier_cells({"conditions": conditions, "table": table})
+    assert cells == {"rotation, 0.05 rad": "0.62 [0.61, 0.64] 0.6", "low-bit, fewest bits": "0.73 [0.72, 0.75] 0.6"}
+
+
+def test_size_rows_share_a_row_between_runs_that_agree():
+    tables = load_module()
+    a = {"label": "a", "sizes": {"fit": 4000, "cal": 3353, "test": 2000, "cal_units": 725, "test_units": 967}}
+    b = {"label": "b", "sizes": {"fit": 4000, "cal": 3353, "test": 2000, "cal_units": 725, "test_units": 967}}
+    c = {"label": "c", "sizes": {"fit": 8381, "cal": 3353, "test": 5028}}
+    rows = tables.size_rows([("detection", "nfcorpus", a), ("detection", "nfcorpus", b), ("classifier", "nfcorpus", c)])
+    assert rows == [["detection", "nfcorpus", "2", "4,000", "3,353", "2,000", "725", "967"],
+                    ["classifier", "nfcorpus", "1", "8,381", "3,353", "5,028", "n/a", "n/a"]]
+
+
+def test_pooled_and_size_tables_have_grouped_headers():
+    tables = load_module()
+    tex = tables.latex_pooled([["nfcorpus", "nomic-embed-text", "unit norm, float32", "0.0", "34.5\u201341.1", "0.0", "100.0",
+                                "minor8", "0.3", "0.2\u201333.0"]], ["100", "1000"])
+    assert "\\multicolumn{2}{c}{norm, $N=100$} & \\multicolumn{2}{c}{norm, $N=1{,}000$}" in tex
+    assert "\\multicolumn{3}{c}{other detector, $N=1{,}000$}" in tex and "\\cmidrule(lr){4-5}\\cmidrule(lr){6-7}\\cmidrule(lr){8-10}" in tex
+    assert "NFCorpus & nomic & unit & 0.0 & 34.5--41.1 & 0.0 & 100.0 & minor8 & 0.3 & 0.2--33.0" in tex
+    sizes = tables.latex_sizes([["detection", "nfcorpus", "4", "4,000", "3,353", "2,000", "725", "967"]])
+    assert "\\multicolumn{3}{c}{vectors} & \\multicolumn{2}{c}{documents}" in sizes
+    assert "detection & NFCorpus & 4 & 4{,}000 & 3{,}353 & 2{,}000 & 725 & 967" in sizes
+
+
+def drift_summary(other: float) -> dict:
+    def flagged(rate):
+        return {"flagged": {"0.05": {"one": {"rate": rate, "interval": [rate - 0.01, rate + 0.02]}}}}
+
+    detectors = lambda value: {"iforest": flagged(value), "norm": flagged(0.049), "grid": {"flagged": {}}}  # noqa: E731
+    return {"git": {"commit": "abcdef0123456789"},
+            "homes": [{"rungs": {"documents": {"detectors": detectors(0.05)}, "corpus": {"detectors": detectors(other)}}}]}
+
+
+def test_drift_table_and_figure_data_follow_the_detector_order():
+    tables = load_module()
+    header, rows, data = tables.drift_table([("nomic-embed-text", drift_summary(0.94)), ("all-minilm", drift_summary(0.72))])
+    assert header == ["detector", "nomic-embed-text: new documents", "nomic-embed-text: other corpus", "all-minilm: new documents",
+                      "all-minilm: other corpus"]
+    assert rows == [["Isolation Forest", "5.0", "94.0 [93.0, 96.0]", "5.0", "72.0 [71.0, 74.0]"],
+                    ["norm", "4.9", "4.9 [3.9, 6.9]", "4.9", "4.9 [3.9, 6.9]"]]
+    assert data[0] == "y label m0_rate m0_minus m0_plus m1_rate m1_minus m1_plus"
+    assert data[1] == "2 {Isolation Forest} 94.00 1.00 2.00 72.00 1.00 2.00" and data[2].startswith("1 {norm} 4.90 1.00 2.00")
+
+
+def test_figure_data_is_written_next_to_the_tables(tmp_path):
+    tables = load_module()
+    for model, other in (("nomic-embed-text", 0.94), ("all-minilm", 0.72)):
+        run = tmp_path / "results" / "drift" / tables.DRIFT_LABEL.format(model=model) / "20260104_000000"
+        run.mkdir(parents=True)
+        with gzip.open(run / "summary.json.gz", "wt", encoding="utf-8") as f:
+            json.dump(drift_summary(other), f)
+    assert tables.main(["--out", str(tmp_path / "out"), "--root", str(tmp_path)]) == 0
+    lines = (tmp_path / "out" / "figure_drift.dat").read_text().splitlines()
+    assert len(lines) == 3 and lines[1].split()[0] == "2" and "## drift" in (tmp_path / "out" / "tables.md").read_text()
