@@ -305,3 +305,24 @@ def test_figure_data_is_written_next_to_the_tables(tmp_path):
     assert tables.main(["--out", str(tmp_path / "out"), "--root", str(tmp_path)]) == 0
     lines = (tmp_path / "out" / "figure_drift.dat").read_text().splitlines()
     assert len(lines) == 3 and lines[1].split()[0] == "2" and "## drift" in (tmp_path / "out" / "tables.md").read_text()
+
+
+def test_stability_row_counts_decisions_and_verdicts_that_differ():
+    tables = load_module()
+
+    def cell(condition, detected, chance, low):
+        levels = {level: {"detected": detected} for level in ("0.6", "0.75", "0.9")}
+        return {"condition": condition, "detector": "norm", "decision": levels,
+                "decision_family": {"detected": detected, "at_chance": chance}, "interval": {"a_plus": [low, 0.9], "a_fold": [None, None]}}
+
+    def summary(replicates, table, verdicts):
+        conditions = {"low-bit k=4 at f32": {"family": "low_bit"}, "gaussian delta=0.1": {"family": "perturbation"}}
+        return {"n_splits": 10, "n_bootstrap": replicates, "table": table, "conditions": conditions, "verdicts": verdicts}
+
+    original = summary(100, [cell("low-bit k=4 at f32", True, False, 0.76), cell("gaussian delta=0.1", False, False, 0.5)],
+                       {"low-bit k=4 at f32": {"detected_by": ["norm"], "at_chance": False}})
+    same = summary(1000, [cell("low-bit k=4 at f32", True, False, 0.761), cell("gaussian delta=0.1", False, True, 0.5)],
+                   {"low-bit k=4 at f32": {"detected_by": ["norm"], "at_chance": False}})
+    assert tables.stability_row(original, same) == ["1,000", "10,000", "2", "1", "0.0010", "1", "0"]
+    lost = summary(1000, [cell("low-bit k=4 at f32", False, False, 0.74)], {"low-bit k=4 at f32": {"detected_by": [], "at_chance": False}})
+    assert tables.stability_row(original, lost) == ["1,000", "10,000", "1", "4", "0.0200", "1", "1"]

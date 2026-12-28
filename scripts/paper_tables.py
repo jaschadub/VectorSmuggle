@@ -37,6 +37,9 @@ Tables:
                 at the calibrated false-positive rate, for new documents of
                 the calibration corpus and for the other corpus. Also written
                 as ``figure_drift.dat`` for the figure of the paper.
+``stability``   per large detection run that was repeated with more
+                bootstrap replicates (labels ``stability_b<B>_<label>``): how
+                many decisions and verdicts differ from the original run.
 ``payload``     per encoder round and model (unit-norm float32 store of the
                 first corpus): payload per vector, mean relative
                 displacement, and bit errors over bits tested.
@@ -341,6 +344,29 @@ def drift_table(runs: list[tuple[str, dict]]) -> tuple[list[str], list[list[str]
     return header, rows, data
 
 
+def stability_row(original: dict, repeated: dict) -> list[str]:
+    """What differs between a run and its repetition with another number of bootstrap replicates."""
+    cells = {(r["condition"], r["detector"]): r for r in original["table"]}
+    compared = differing = 0
+    shift = 0.0
+    for r in repeated["table"]:
+        o = cells.get((r["condition"], r["detector"]))
+        if o is None:
+            continue
+        compared += 1
+        pairs = [(o["decision_family"][k], r["decision_family"][k]) for k in ("detected", "at_chance")]
+        pairs += [(o["decision"][level]["detected"], r["decision"][level]["detected"]) for level in o["decision"]]
+        differing += sum(a != b for a, b in pairs)
+        for stat in ("a_plus", "a_fold"):
+            for a, b in zip(o["interval"][stat], r["interval"][stat], strict=True):
+                if a is not None and b is not None:
+                    shift = max(shift, abs(number(a) - number(b)))
+    channels = [name for name, c in original["conditions"].items() if c["family"] in CHANNEL_FAMILIES and name in repeated["verdicts"]]
+    changed = sum(verdict_kind(original["verdicts"][n]) != verdict_kind(repeated["verdicts"][n]) for n in channels)
+    replicates = lambda s: f"{s['n_splits'] * s['n_bootstrap']:,}"  # noqa: E731
+    return [replicates(original), replicates(repeated), f"{compared:,}", str(differing), f"{shift:.4f}", str(len(channels)), str(changed)]
+
+
 def small_rows(summary: dict) -> list[dict]:
     """Per message size and channel of a small-message run: footprint and the best supported detection rate."""
     rows = []
@@ -596,6 +622,17 @@ def build(root: Path = PROJECT_ROOT) -> tuple[dict[str, tuple[list[str], list[li
     if runs:
         tables["sizes"] = (["experiment", "corpus", "runs", "fitting vectors", "calibration vectors", "test vectors",
                             "calibration documents", "test documents"], size_rows(runs))
+    rows = []
+    for label, corpus, model, store in run_labels():
+        for path in sorted((root / "results" / "detection").glob(f"stability_b*_{label}/*/summary.json*")):
+            if label not in detection:
+                continue
+            repeated = load(path)
+            sources.append(f"{path.parent.relative_to(root)} (commit {repeated['git']['commit'][:7]})")
+            rows.append([corpus, model, store, *stability_row(detection[label][3], repeated)])
+    if rows:
+        tables["stability"] = (["corpus", "model", "stored as", "replicates", "replicates, repeated", "cells", "decisions that differ",
+                                "largest shift of a bound", "channel settings", "verdicts changed"], rows)
     drift = []
     for model in MODELS:
         path = latest("drift", DRIFT_LABEL.format(model=model), root)
@@ -649,6 +686,10 @@ LEGENDS = {
     "drift": f"Share (%) of clean vectors flagged by detectors fitted and calibrated on NFCorpus for a false-positive rate "
              f"of {100 * float(DRIFT_ALPHA):g}% (one-sided threshold): new documents of the same corpus, and the vectors of "
              "Quora under the same model, with the interval of the latter.",
+    "stability": "Large detection runs repeated with more bootstrap replicates and the same splits: pooled replicates of the "
+                 "original and of the repeated run, detector-by-condition cells compared, single-detector and family decisions "
+                 "that differ (detection at each level, and at chance), the largest shift of a bound of the 95% interval of either "
+                 "statistic, and the channel operating points whose verdict changed.",
     "sizes": "Vectors and documents per fold (means over the splits where they vary), after the caps on fold sizes.",
     "small": "One carrier record of a short message: records the message needs, mean relative displacement, and the highest "
              "detection rate of any detector at the false-positive rate the calibration fold supports, with the false alerts "
