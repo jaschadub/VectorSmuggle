@@ -488,6 +488,8 @@ LATEX_HEADS = {"nearest neighbour": "k-NN", "coordinate": "coord.", "minor direc
                "angle, bits per pair": "setting", "bytes per vector, by dimension": "bytes, by dimension",
                "fitting vectors": "fit", "calibration vectors": "calibration", "test vectors": "test",
                "calibration documents": "calibration", "test documents": "test",
+               "replicates, repeated": "repeated", "decisions that differ": "decisions differing",
+               "largest shift of a bound": "largest shift", "channel settings": "settings", "verdicts changed": "verdicts changed",
                "nomic-embed-text": "nomic", "all-minilm": "MiniLM", "nfcorpus": "NFCorpus", "quora": "Quora",
                "raw output": "raw", "unit norm, float32": "unit"}
 
@@ -711,6 +713,7 @@ LEGENDS = {
 _RAGGED, _CENTRED = ">{\\raggedright\\arraybackslash}", ">{\\centering\\arraybackslash}"
 LATEX_ALIGN = {
     "protect": "lllccccl",
+    "stability": "lllrrrrrrr",
     "config": f"{_RAGGED}p{{0.39\\linewidth}}{_RAGGED}p{{0.55\\linewidth}}",
     "stores": f"{_RAGGED}p{{0.30\\linewidth}}ccccc>{{\\raggedleft\\arraybackslash}}p{{0.12\\linewidth}}",
     "engines": "lc" + "".join(f"{_CENTRED}p{{{width}\\linewidth}}" for width in ("0.15", "0.15", "0.15", "0.17")),
